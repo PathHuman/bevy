@@ -147,9 +147,10 @@ pub struct FogVolume {
     ///
     /// At 0.0, surfaces are lit as if there was no fog. At 1.0, the light of
     /// directional, point, spot and rect lights is attenuated by the fog between
-    /// the surface and the light (for a rect light, its point closest to the
-    /// surface), following Beer's law with this volume's `density_factor`,
-    /// `absorption` and `scattering`. Values in between attenuate less.
+    /// the surface and the light (for a rect light, averaged over pieces of its
+    /// rectangle of up to 1 meter, at most 4 along each side), following Beer's
+    /// law with this volume's `density_factor`, `absorption` and `scattering`.
+    /// Values in between attenuate less.
     ///
     /// The light that crosses `d` meters of this volume's fog is multiplied by
     /// `exp(-surface_shadows * density_factor * (absorption + scattering) * d)`.

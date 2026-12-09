@@ -119,21 +119,54 @@ fn clustered_light_fog_transmittance(light_id: u32, P: vec3<f32>) -> f32 {
     return fog_transmittance_to(light_id, P, light_position);
 }
 
-// A rect light shines from its whole rectangle: the fog is taken on the segment
-// to the rectangle's point closest to `P`.
+// How big the pieces of a rect light are, at most, for its fog, and how many
+// there are along each side, at most.
+const RECT_LIGHT_FOG_PIECE_SIZE: f32 = 1.0;
+const RECT_LIGHT_FOG_MAX_PIECES: f32 = 4.0;
+
+// A rect light shines from its whole rectangle, and the fog between a surface
+// and each part of it can differ. The rectangle is cut into pieces of at most
+// `RECT_LIGHT_FOG_PIECE_SIZE` along each side, as many for every surface so
+// the count never changes across one. The fog is taken on the segment to each
+// piece's center, weighted by the light that piece sends to the surface:
+// `cos(surface) * cos(light) / distance²`, none from behind the surface. `N`
+// is the surface's normal.
 @if(FOG_VOLUME_SHADOWS)
 fn rect_light_fog_transmittance(
     light_id: u32,
     light: ptr<function, RectLight>,
     P: vec3<f32>,
+    N: vec3<f32>,
 ) -> f32 {
-    let offset = P - (*light).position;
-    let half_width = 0.5 * (*light).width;
-    let half_height = 0.5 * (*light).height;
-    let closest_point = (*light).position
-        + (*light).right * clamp(dot(offset, (*light).right), -half_width, half_width)
-        + (*light).up * clamp(dot(offset, (*light).up), -half_height, half_height);
-    return fog_transmittance_to(light_id, P, closest_point);
+    let light_normal = cross((*light).up, (*light).right);
+    let size = vec2((*light).width, (*light).height);
+    let pieces = vec2<u32>(clamp(
+        ceil(size / RECT_LIGHT_FOG_PIECE_SIZE),
+        vec2(1.0),
+        vec2(RECT_LIGHT_FOG_MAX_PIECES),
+    ));
+    let piece_size = size / vec2<f32>(pieces);
+    var weighted_transmittance = 0.0;
+    var total_weight = 0.0;
+    for (var i = 0u; i < pieces.x; i += 1u) {
+        for (var j = 0u; j < pieces.y; j += 1u) {
+            let offset = (vec2(f32(i), f32(j)) + 0.5) * piece_size - 0.5 * size;
+            let center = (*light).position + (*light).right * offset.x + (*light).up * offset.y;
+            let to_piece = center - P;
+            let distance_squared = dot(to_piece, to_piece);
+            let L = to_piece * inverseSqrt(distance_squared);
+            let weight = max(dot(N, L), 0.0) * max(dot(light_normal, -L), 0.0) / distance_squared;
+            if weight > 0.0 {
+                weighted_transmittance += weight * fog_transmittance_to(light_id, P, center);
+                total_weight += weight;
+            }
+        }
+    }
+    // No piece faces the surface: the light reaches it, if at all, edge on.
+    if total_weight <= 0.0 {
+        return fog_transmittance_to(light_id, P, (*light).position);
+    }
+    return weighted_transmittance / total_weight;
 }
 
 // The fog on the segment from `P` to `light_point`, in the fog volumes that

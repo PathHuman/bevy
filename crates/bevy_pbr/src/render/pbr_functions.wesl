@@ -709,7 +709,12 @@ fn apply_pbr_lighting(
         // clustered have no list of the fog volumes they reach.
         @if(FOG_VOLUME_SHADOWS && AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_3)
         if any(light_contrib > vec3(0.0)) {
-            light_contrib *= lighting::rect_light_fog_transmittance(light_id, &light, in.world_position.xyz);
+            light_contrib *= lighting::rect_light_fog_transmittance(
+                light_id,
+                &light,
+                in.world_position.xyz,
+                in.N,
+            );
         }
         direct_light += light_contrib;
 
@@ -722,6 +727,7 @@ fn apply_pbr_lighting(
                 light_id,
                 &light,
                 diffuse_transmissive_lobe_world_position.xyz,
+                -in.N,
             );
         }
         transmitted_light += transmitted_light_contrib;
