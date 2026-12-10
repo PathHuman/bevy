@@ -119,18 +119,18 @@ fn clustered_light_fog_transmittance(light_id: u32, P: vec3<f32>) -> f32 {
     return fog_transmittance_to(light_id, P, light_position);
 }
 
-// How big the pieces of a rect light are, at most, for its fog, and how many
-// there are along each side, at most.
+// How big the pieces of a rect light are, at most, for its fog, up to four.
 const RECT_LIGHT_FOG_PIECE_SIZE: f32 = 1.0;
-const RECT_LIGHT_FOG_MAX_PIECES: f32 = 4.0;
 
 // A rect light shines from its whole rectangle, and the fog between a surface
-// and each part of it can differ. The rectangle is cut into pieces of at most
-// `RECT_LIGHT_FOG_PIECE_SIZE` along each side, as many for every surface so
-// the count never changes across one. The fog is taken on the segment to each
-// piece's center, weighted by the light that piece sends to the surface:
-// `cos(surface) * cos(light) / distance²`, none from behind the surface. `N`
-// is the surface's normal.
+// and each part of it can differ. A light of at most `RECT_LIGHT_FOG_PIECE_SIZE`
+// a side takes the fog to its center; a bigger one is cut into up to four
+// pieces of at most that size where they can be (four along a long light, two
+// by two on a wide one), as many for every surface so the count never changes
+// across one. The fog is taken on the segment to each piece's center, all in
+// one pass over the fog volumes, and weighted by the light that piece sends to
+// the surface: `cos(surface) * cos(light) / distance²`, none from behind the
+// surface. `N` is the surface's normal.
 @if(FOG_VOLUME_SHADOWS)
 fn rect_light_fog_transmittance(
     light_id: u32,
@@ -138,35 +138,98 @@ fn rect_light_fog_transmittance(
     P: vec3<f32>,
     N: vec3<f32>,
 ) -> f32 {
-    let light_normal = cross((*light).up, (*light).right);
     let size = vec2((*light).width, (*light).height);
-    let pieces = vec2<u32>(clamp(
-        ceil(size / RECT_LIGHT_FOG_PIECE_SIZE),
-        vec2(1.0),
-        vec2(RECT_LIGHT_FOG_MAX_PIECES),
-    ));
+    let long_side = max(size.x, size.y);
+    if long_side <= RECT_LIGHT_FOG_PIECE_SIZE {
+        return fog_transmittance_to(light_id, P, (*light).position);
+    }
+    var pieces: vec2<u32>;
+    if long_side >= 2.0 * min(size.x, size.y) {
+        let along = u32(min(ceil(long_side / RECT_LIGHT_FOG_PIECE_SIZE), 4.0));
+        pieces = select(vec2(1u, along), vec2(along, 1u), size.x >= size.y);
+    } else {
+        pieces = vec2<u32>(min(ceil(size / RECT_LIGHT_FOG_PIECE_SIZE), vec2(2.0)));
+    }
     let piece_size = size / vec2<f32>(pieces);
-    var weighted_transmittance = 0.0;
-    var total_weight = 0.0;
-    for (var i = 0u; i < pieces.x; i += 1u) {
-        for (var j = 0u; j < pieces.y; j += 1u) {
-            let offset = (vec2(f32(i), f32(j)) + 0.5) * piece_size - 0.5 * size;
-            let center = (*light).position + (*light).right * offset.x + (*light).up * offset.y;
-            let to_piece = center - P;
+    let light_normal = cross((*light).up, (*light).right);
+    var ends: array<vec3<f32>, 4>;
+    var weights = vec4(0.0);
+    for (var k = 0u; k < 4u; k += 1u) {
+        // Past the count, the first pieces again, with no weight.
+        let piece = vec2(k % pieces.x, (k / pieces.x) % pieces.y);
+        let offset = (vec2<f32>(piece) + 0.5) * piece_size - 0.5 * size;
+        ends[k] = (*light).position + (*light).right * offset.x + (*light).up * offset.y;
+        if k < pieces.x * pieces.y {
+            let to_piece = ends[k] - P;
             let distance_squared = dot(to_piece, to_piece);
             let L = to_piece * inverseSqrt(distance_squared);
-            let weight = max(dot(N, L), 0.0) * max(dot(light_normal, -L), 0.0) / distance_squared;
-            if weight > 0.0 {
-                weighted_transmittance += weight * fog_transmittance_to(light_id, P, center);
-                total_weight += weight;
-            }
+            weights[k] = max(dot(N, L), 0.0) * max(dot(light_normal, -L), 0.0) / distance_squared;
         }
     }
+    let total_weight = dot(weights, vec4(1.0));
     // No piece faces the surface: the light reaches it, if at all, edge on.
     if total_weight <= 0.0 {
         return fog_transmittance_to(light_id, P, (*light).position);
     }
-    return weighted_transmittance / total_weight;
+    return dot(weights, fog_transmittance_to_four(light_id, P, ends)) / total_weight;
+}
+
+// The fog on the four segments from `P` to `ends`, in the fog volumes that
+// clustered light `light_id` can reach, in one pass over them: each volume
+// read once, `P` moved into its space once, its box tested against the four
+// segments together.
+@if(FOG_VOLUME_SHADOWS)
+fn fog_transmittance_to_four(
+    light_id: u32,
+    P: vec3<f32>,
+    ends: array<vec3<f32>, 4>,
+) -> vec4<f32> {
+    let lengths = vec4(
+        distance(P, ends[0]),
+        distance(P, ends[1]),
+        distance(P, ends[2]),
+        distance(P, ends[3]),
+    );
+    let segments_min = min(P, min(min(ends[0], ends[1]), min(ends[2], ends[3])));
+    let segments_max = max(P, max(max(ends[0], ends[1]), max(ends[2], ends[3])));
+    let words_per_light = (view_bindings::fog_volume_shadows.volume_count + 31u) / 32u;
+    var optical_depth = vec4(0.0);
+    for (var word = 0u; word < words_per_light; word += 1u) {
+        var mask = view_bindings::fog_volume_shadows.light_masks[light_id * words_per_light + word];
+        while (mask != 0u) {
+            let volume_index = word * 32u + countTrailingZeros(mask);
+            mask &= mask - 1u;
+            let volume = &view_bindings::fog_volume_shadows.volumes[volume_index];
+            if any(segments_max < (*volume).world_min) || any(segments_min > (*volume).world_max) {
+                continue;
+            }
+            let local_from_world = (*volume).local_from_world;
+            let origin = (local_from_world * vec4(P, 1.0)).xyz;
+            let d0 = (local_from_world * vec4(ends[0] - P, 0.0)).xyz;
+            let d1 = (local_from_world * vec4(ends[1] - P, 0.0)).xyz;
+            let d2 = (local_from_world * vec4(ends[2] - P, 0.0)).xyz;
+            let d3 = (local_from_world * vec4(ends[3] - P, 0.0)).xyz;
+            // Where each segment enters and leaves the unit cube, as fractions
+            // of the segment.
+            let dx = vec4(d0.x, d1.x, d2.x, d3.x);
+            let dy = vec4(d0.y, d1.y, d2.y, d3.y);
+            let dz = vec4(d0.z, d1.z, d2.z, d3.z);
+            let tiny = vec4(1.0e-12);
+            let inverse_x = 1.0 / select(dx, tiny, abs(dx) < tiny);
+            let inverse_y = 1.0 / select(dy, tiny, abs(dy) < tiny);
+            let inverse_z = 1.0 / select(dz, tiny, abs(dz) < tiny);
+            let x0 = (-0.5 - origin.x) * inverse_x;
+            let x1 = (0.5 - origin.x) * inverse_x;
+            let y0 = (-0.5 - origin.y) * inverse_y;
+            let y1 = (0.5 - origin.y) * inverse_y;
+            let z0 = (-0.5 - origin.z) * inverse_z;
+            let z1 = (0.5 - origin.z) * inverse_z;
+            let enter = max(max(min(x0, x1), min(y0, y1)), max(min(z0, z1), vec4(0.0)));
+            let leave = min(min(max(x0, x1), max(y0, y1)), min(max(z0, z1), vec4(1.0)));
+            optical_depth += max(leave - enter, vec4(0.0)) * lengths * (*volume).extinction;
+        }
+    }
+    return exp(-optical_depth);
 }
 
 // The fog on the segment from `P` to `light_point`, in the fog volumes that
