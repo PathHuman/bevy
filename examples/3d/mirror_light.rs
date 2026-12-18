@@ -10,33 +10,25 @@
 //! Each mirror also shows its reflection, drawn by a second camera as in the
 //! `mirror` example.
 //!
-//! | Key       | Action                                    |
-//! |-----------|-------------------------------------------|
-//! | `Space`   | The mirrors' light on or off              |
+//! | Key       | Action                                                          |
+//! |-----------|-----------------------------------------------------------------|
+//! | `Space`   | The mirrors' light on or off                                    |
 //! | `T`       | With its frame, or a plain spot light (with or without shadows) |
-//! | `M`       | One, two or three mirrors                 |
-//! | `L`       | Both lamps, the fixed one or the moving one |
-//! | `P`       | Pause or resume the moving lamp           |
-//! | `F`       | Pause or resume the fox                   |
-//! | `1` - `3` | Viewpoints                                |
-//! | Drag      | Orbit the camera                          |
+//! | `M`       | One, two or three mirrors                                       |
+//! | `P`       | Pause or resume the moving lamp and the fox                     |
+//! | `1` - `3` | Viewpoints                                                      |
 
 use std::f32::consts::{FRAC_PI_2, PI};
 
 use bevy::{
     camera::{visibility::RenderLayers, Hdr, RenderTarget},
     core_pipeline::tonemapping::{DebandDither, Tonemapping},
-    diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin},
-    input::mouse::AccumulatedMouseMotion,
+    diagnostic::{Diagnostic, DiagnosticsStore, FrameTimeDiagnosticsPlugin},
     light::SpotLightFrame,
     math::{reflection_matrix, uvec2, vec3},
     pbr::{ExtendedMaterial, MaterialExtension},
     prelude::*,
-    render::{
-        diagnostic::RenderDiagnosticsPlugin,
-        render_resource::{AsBindGroup, TextureFormat},
-        view::screenshot::{save_to_disk, Screenshot},
-    },
+    render::render_resource::{AsBindGroup, TextureFormat},
     shader::ShaderRef,
     window::WindowResized,
 };
@@ -53,9 +45,6 @@ const MIRROR_FACE_LAYER: usize = 1;
 /// floor up to `ROOM_HEIGHT`.
 const ROOM_HALF_WIDTH: f32 = 5.0;
 const ROOM_HEIGHT: f32 = 3.2;
-
-/// The point the camera orbits around.
-const ORBIT_TARGET: Vec3 = vec3(0.0, 1.2, -1.5);
 
 /// The fox's path: a circle in front of the back mirror, through the light
 /// the mirror sends back.
@@ -194,14 +183,6 @@ struct HelpText;
 #[derive(Component)]
 struct Fox;
 
-/// Which lamps are on.
-#[derive(Clone, Copy, PartialEq)]
-enum Lamps {
-    Both,
-    FixedOnly,
-    MovingOnly,
-}
-
 /// How the lights the mirrors send back are made: with a [`SpotLightFrame`],
 /// or, to compare, as plain spot lights at the lamps' reflections.
 #[derive(Clone, Copy, PartialEq)]
@@ -217,13 +198,7 @@ struct Settings {
     mirror_light: bool,
     kind: MirrorLightKind,
     mirrors: usize,
-    lamps: Lamps,
-    moving_lamp_paused: bool,
-    fox_paused: bool,
-    /// How far along its sweep the moving lamp is, in seconds.
-    moving_lamp_time: f32,
-    /// How far along its circle the fox is, in seconds.
-    fox_time: f32,
+    paused: bool,
 }
 
 impl Default for Settings {
@@ -232,14 +207,14 @@ impl Default for Settings {
             mirror_light: true,
             kind: MirrorLightKind::Framed,
             mirrors: 3,
-            lamps: Lamps::Both,
-            moving_lamp_paused: false,
-            fox_paused: false,
-            moving_lamp_time: 0.0,
-            fox_time: 0.0,
+            paused: false,
         }
     }
 }
+
+/// How long the moving lamp and the fox have moved, in seconds.
+#[derive(Resource, Default)]
+struct MovingTime(f32);
 
 /// The image each mirror's camera draws into, one per mirror.
 #[derive(Resource)]
@@ -263,45 +238,41 @@ impl MaterialExtension for ScreenSpaceTextureExtension {
 type MirrorFaceMaterial = ExtendedMaterial<StandardMaterial, ScreenSpaceTextureExtension>;
 
 fn main() {
-    let mut app = App::new();
-    app.add_plugins(DefaultPlugins.set(WindowPlugin {
-        primary_window: Some(Window {
-            title: "Bevy Mirror Light Example".into(),
-            resolution: pictures::resolution(),
-            present_mode: pictures::present_mode(),
+    App::new()
+        .add_plugins(DefaultPlugins.set(WindowPlugin {
+            primary_window: Some(Window {
+                title: "Bevy Mirror Light Example".into(),
+                ..default()
+            }),
             ..default()
-        }),
-        ..default()
-    }))
-    .add_plugins((
-        MaterialPlugin::<MirrorFaceMaterial>::default(),
-        FrameTimeDiagnosticsPlugin::default(),
-    ))
-    .insert_resource(GlobalAmbientLight {
-        brightness: 15.0,
-        ..default()
-    })
-    .init_resource::<Settings>()
-    .add_systems(Startup, setup)
-    .add_systems(
-        Update,
-        (
-            change_settings,
-            orbit_camera,
-            switch_view,
-            move_lamps,
-            walk_fox,
-            show_mirrors,
-            update_mirror_lights,
-            update_mirror_cameras,
-            resize_mirror_images,
-            update_help_text,
+        }))
+        .add_plugins((
+            MaterialPlugin::<MirrorFaceMaterial>::default(),
+            FrameTimeDiagnosticsPlugin::default(),
+        ))
+        .insert_resource(GlobalAmbientLight {
+            brightness: 15.0,
+            ..default()
+        })
+        .init_resource::<Settings>()
+        .init_resource::<MovingTime>()
+        .add_systems(Startup, setup)
+        .add_systems(
+            Update,
+            (
+                change_settings,
+                switch_view,
+                move_lamp_and_fox,
+                show_mirrors,
+                update_mirror_lights,
+                update_mirror_cameras,
+                resize_mirror_images,
+                update_help_text,
+            )
+                .chain(),
         )
-            .chain(),
-    )
-    .add_systems(Update, play_fox_animation);
-    pictures::add(&mut app);
-    app.run();
+        .add_systems(Update, play_fox_animation)
+        .run();
 }
 
 fn setup(
@@ -604,9 +575,12 @@ fn spawn_lamps(
             Transform::from_xyz(position.x, position.y + 0.5 * rod, position.z),
             bevy::light::NotShadowCaster,
         ));
-        for mirror in 0..mirror_places().len() {
+        // The light each mirror sends back, placed by
+        // `update_mirror_lights`.
+        for (mirror, place) in mirror_places().iter().enumerate() {
             commands.spawn((
                 SpotLight::default(),
+                place.frame(lamp_entity),
                 Transform::default(),
                 Visibility::Hidden,
                 MirrorLight {
@@ -645,7 +619,12 @@ fn view(index: usize) -> (Transform, PerspectiveProjection) {
     )
 }
 
-fn change_settings(keys: Res<ButtonInput<KeyCode>>, mut settings: ResMut<Settings>) {
+fn change_settings(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut settings: ResMut<Settings>,
+    mirror_lights: Query<(Entity, &MirrorLight)>,
+    mut commands: Commands,
+) {
     if keys.just_pressed(KeyCode::Space) {
         settings.mirror_light = !settings.mirror_light;
     }
@@ -655,22 +634,23 @@ fn change_settings(keys: Res<ButtonInput<KeyCode>>, mut settings: ResMut<Setting
             MirrorLightKind::PlainWithShadows => MirrorLightKind::PlainWithoutShadows,
             MirrorLightKind::PlainWithoutShadows => MirrorLightKind::Framed,
         };
+        // The frame on each light a mirror sends back, or none.
+        let mirrors = mirror_places();
+        for (entity, mirror_light) in &mirror_lights {
+            if settings.kind == MirrorLightKind::Framed {
+                commands
+                    .entity(entity)
+                    .insert(mirrors[mirror_light.mirror].frame(mirror_light.lamp));
+            } else {
+                commands.entity(entity).remove::<SpotLightFrame>();
+            }
+        }
     }
     if keys.just_pressed(KeyCode::KeyM) {
         settings.mirrors = settings.mirrors % 3 + 1;
     }
-    if keys.just_pressed(KeyCode::KeyL) {
-        settings.lamps = match settings.lamps {
-            Lamps::Both => Lamps::FixedOnly,
-            Lamps::FixedOnly => Lamps::MovingOnly,
-            Lamps::MovingOnly => Lamps::Both,
-        };
-    }
     if keys.just_pressed(KeyCode::KeyP) {
-        settings.moving_lamp_paused = !settings.moving_lamp_paused;
-    }
-    if keys.just_pressed(KeyCode::KeyF) {
-        settings.fox_paused = !settings.fox_paused;
+        settings.paused = !settings.paused;
     }
 }
 
@@ -691,66 +671,23 @@ fn switch_view(
     }
 }
 
-/// Orbits the main camera around [`ORBIT_TARGET`] while the left mouse button
-/// is down.
-fn orbit_camera(
-    mut cameras: Query<&mut Transform, With<MainCamera>>,
-    buttons: Res<ButtonInput<MouseButton>>,
-    motion: Res<AccumulatedMouseMotion>,
-) {
-    if !buttons.pressed(MouseButton::Left) || motion.delta == Vec2::ZERO {
-        return;
-    }
-    for mut transform in &mut cameras {
-        let distance = transform.translation.distance(ORBIT_TARGET);
-        let (yaw, pitch, _) = transform.rotation.to_euler(EulerRot::YXZ);
-        let yaw = yaw - motion.delta.x * 0.004;
-        let pitch = (pitch - motion.delta.y * 0.003).clamp(-1.2, 0.6);
-        transform.rotation = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
-        transform.translation = ORBIT_TARGET - transform.forward() * distance;
-        // Stay inside the room.
-        transform.translation = transform
-            .translation
-            .clamp(vec3(-4.6, 0.3, -4.6), vec3(4.6, ROOM_HEIGHT - 0.3, 4.6));
-    }
-}
-
-/// Turns the lamps on or off as chosen, and sweeps the moving lamp.
-fn move_lamps(
+/// Sweeps the moving lamp, and walks the fox around its circle.
+fn move_lamp_and_fox(
     time: Res<Time>,
-    mut settings: ResMut<Settings>,
-    mut lamps: Query<(&Lamp, &mut Transform, &mut Visibility)>,
-) {
-    if !settings.moving_lamp_paused {
-        settings.moving_lamp_time += time.delta_secs();
-    }
-    for (lamp, mut transform, mut visibility) in &mut lamps {
-        let on = match settings.lamps {
-            Lamps::Both => true,
-            Lamps::FixedOnly => *lamp == Lamp::Fixed,
-            Lamps::MovingOnly => *lamp == Lamp::Moving,
-        };
-        visibility.set_if_neq(if on {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        });
-        if *lamp == Lamp::Moving {
-            transform.look_to(moving_lamp_direction(settings.moving_lamp_time), Vec3::Y);
-        }
-    }
-}
-
-/// Walks the fox around its circle.
-fn walk_fox(
-    time: Res<Time>,
-    mut settings: ResMut<Settings>,
+    settings: Res<Settings>,
+    mut moving_time: ResMut<MovingTime>,
+    mut lamps: Query<(&Lamp, &mut Transform), Without<Fox>>,
     mut foxes: Query<&mut Transform, With<Fox>>,
 ) {
-    if !settings.fox_paused {
-        settings.fox_time += time.delta_secs();
+    if !settings.paused {
+        moving_time.0 += time.delta_secs();
     }
-    let angle = settings.fox_time * FOX_SPEED / FOX_PATH_RADIUS;
+    for (lamp, mut transform) in &mut lamps {
+        if *lamp == Lamp::Moving {
+            transform.look_to(moving_lamp_direction(moving_time.0), Vec3::Y);
+        }
+    }
+    let angle = moving_time.0 * FOX_SPEED / FOX_PATH_RADIUS;
     for mut transform in &mut foxes {
         transform.translation =
             FOX_PATH_CENTER + vec3(ops::cos(angle), 0.0, ops::sin(angle)) * FOX_PATH_RADIUS;
@@ -791,32 +728,27 @@ fn show_mirrors(
 }
 
 /// Places each light a mirror sends back at its lamp's reflection in that
-/// mirror, with the lamp's beam reflected, and keeps it to the mirror's frame.
+/// mirror, with the lamp's beam reflected.
 fn update_mirror_lights(
     settings: Res<Settings>,
-    lamps: Query<(&SpotLight, &GlobalTransform, &Visibility), (With<Lamp>, Without<MirrorLight>)>,
+    lamps: Query<(&SpotLight, &GlobalTransform), (With<Lamp>, Without<MirrorLight>)>,
     mut mirror_lights: Query<(
-        Entity,
         &MirrorLight,
         &mut SpotLight,
         &mut Transform,
         &mut Visibility,
     )>,
-    mut commands: Commands,
 ) {
     let mirrors = mirror_places();
-    for (entity, mirror_light, mut light, mut transform, mut visibility) in &mut mirror_lights {
+    for (mirror_light, mut light, mut transform, mut visibility) in &mut mirror_lights {
         let mirror = &mirrors[mirror_light.mirror];
-        let Ok((lamp, lamp_transform, lamp_visibility)) = lamps.get(mirror_light.lamp) else {
+        let Ok((lamp, lamp_transform)) = lamps.get(mirror_light.lamp) else {
             continue;
         };
         let lamp_position = lamp_transform.translation();
         // A mirror sends back nothing of a lamp behind it.
         let in_front = mirror.normal.dot(lamp_position - mirror.center) > 0.0;
-        let on = settings.mirror_light
-            && mirror_light.mirror < settings.mirrors
-            && *lamp_visibility != Visibility::Hidden
-            && in_front;
+        let on = settings.mirror_light && mirror_light.mirror < settings.mirrors && in_front;
         visibility.set_if_neq(if on {
             Visibility::Inherited
         } else {
@@ -842,13 +774,6 @@ fn update_mirror_lights(
             shadow_maps_enabled: settings.kind != MirrorLightKind::PlainWithoutShadows,
             ..*lamp
         };
-        if settings.kind == MirrorLightKind::Framed {
-            commands
-                .entity(entity)
-                .insert(mirror.frame(mirror_light.lamp));
-        } else {
-            commands.entity(entity).remove::<SpotLightFrame>();
-        }
     }
 }
 
@@ -953,384 +878,27 @@ fn update_help_text(
         .count();
     let frame_time = diagnostics
         .get(&FrameTimeDiagnosticsPlugin::FRAME_TIME)
-        .and_then(|frame_time| frame_time.smoothed())
+        .and_then(Diagnostic::smoothed)
         .unwrap_or(0.0);
-    let on_off = |on: bool| if on { "on" } else { "off" };
     let kind = match settings.kind {
         MirrorLightKind::Framed => "through its frame (SpotLightFrame)",
         MirrorLightKind::PlainWithShadows => "a plain spot light, with shadows",
         MirrorLightKind::PlainWithoutShadows => "a plain spot light, without shadows",
-    };
-    let lamps = match settings.lamps {
-        Lamps::Both => "both",
-        Lamps::FixedOnly => "the fixed one",
-        Lamps::MovingOnly => "the moving one",
     };
     for mut text in &mut texts {
         text.0 = format!(
             "(Space) Mirrors' light: {} ({} lights sent back)\n\
              (T) Each: {}\n\
              (M) Mirrors: {}\n\
-             (L) Lamps: {}\n\
-             (P) Moving lamp: {}\n\
-             (F) Fox: {}\n\
-             (1-3) Viewpoints, drag to orbit\n\
+             (P) Moving lamp and fox: {}\n\
+             (1-3) Viewpoints\n\
              Frame: {:.2} ms",
-            on_off(settings.mirror_light),
+            if settings.mirror_light { "on" } else { "off" },
             shining,
             kind,
             settings.mirrors,
-            lamps,
-            if settings.moving_lamp_paused {
-                "paused"
-            } else {
-                "moving"
-            },
-            if settings.fox_paused {
-                "paused"
-            } else {
-                "walking"
-            },
+            if settings.paused { "paused" } else { "moving" },
             frame_time,
         );
-    }
-}
-
-/// For the issue's pictures and timings, not part of the example: with
-/// `MIRROR_LIGHT_PICTURES=<folder>`, the example goes through a list of
-/// settings, takes a picture of each into that folder and prints the GPU
-/// passes' times, then films the moving lamp's sweep frame by frame, and
-/// quits. With `MIRROR_LIGHT_TIMING` too, it only times the mirrors' light,
-/// off and on in turn, five rounds, without waiting for the screen.
-/// `MIRROR_LIGHT_SIZE=<width>x<height>` sets the window's size.
-mod pictures {
-    use super::*;
-    use bevy::window::{PresentMode, WindowResolution};
-
-    /// One picture: the settings and the viewpoint.
-    struct Step {
-        name: String,
-        view: usize,
-        mirror_light: bool,
-        kind: MirrorLightKind,
-        mirrors: usize,
-        lamps: Lamps,
-        moving_lamp_time: f32,
-        fox_time: f32,
-    }
-
-    fn step(
-        name: &str,
-        view: usize,
-        mirror_light: bool,
-        mirrors: usize,
-        lamps: Lamps,
-        moving_lamp_time: f32,
-        fox_time: f32,
-    ) -> Step {
-        Step {
-            name: name.to_string(),
-            view,
-            mirror_light,
-            kind: MirrorLightKind::Framed,
-            mirrors,
-            lamps,
-            moving_lamp_time,
-            fox_time,
-        }
-    }
-
-    /// The same with plain spot lights at the lamps' reflections.
-    fn plain(name: &str, kind: MirrorLightKind) -> Step {
-        Step {
-            kind,
-            ..step(name, 2, true, 1, Lamps::FixedOnly, 0.0, 5.9)
-        }
-    }
-
-    /// The timing: each number of mirrors, their light off then on, five
-    /// rounds, so that the GPU's clocks drifting over the run weigh alike on
-    /// both.
-    fn timing_steps() -> Vec<Step> {
-        let mut steps = Vec::new();
-        for round in 1..=5 {
-            for mirrors in 1..=3 {
-                // Off; plain shadowed spot lights at the lamps' reflections,
-                // the cost of as many lights without the frame; framed.
-                for (way, on, kind) in [
-                    ("off", false, MirrorLightKind::Framed),
-                    ("plain", true, MirrorLightKind::PlainWithShadows),
-                    ("framed", true, MirrorLightKind::Framed),
-                ] {
-                    let name = format!("round_{round}_mirrors_{mirrors}_{way}");
-                    steps.push(Step {
-                        kind,
-                        ..step(&name, 1, on, mirrors, Lamps::Both, 1.2, 4.0)
-                    });
-                }
-            }
-        }
-        steps
-    }
-
-    fn picture_steps() -> Vec<Step> {
-        vec![
-            step("1_overview_bevy_today", 1, false, 3, Lamps::Both, 1.2, 2.0),
-            step("1_overview_mirror_light", 1, true, 3, Lamps::Both, 1.2, 2.0),
-            step(
-                "2_floor_bevy_today",
-                2,
-                false,
-                1,
-                Lamps::FixedOnly,
-                0.0,
-                5.9,
-            ),
-            step(
-                "2_floor_mirror_light",
-                2,
-                true,
-                1,
-                Lamps::FixedOnly,
-                0.0,
-                5.9,
-            ),
-            plain(
-                "2_floor_plain_spot_light_with_shadows",
-                MirrorLightKind::PlainWithShadows,
-            ),
-            plain(
-                "2_floor_plain_spot_light_without_shadows",
-                MirrorLightKind::PlainWithoutShadows,
-            ),
-            step("3_ball_bevy_today", 3, false, 1, Lamps::FixedOnly, 0.0, 2.0),
-            step(
-                "3_ball_mirror_light",
-                3,
-                true,
-                1,
-                Lamps::FixedOnly,
-                0.0,
-                2.0,
-            ),
-            // The cost: each number of mirrors, their light off then on.
-            step("cost_1_mirror_off", 1, false, 1, Lamps::Both, 1.2, 4.0),
-            step("cost_1_mirror_on", 1, true, 1, Lamps::Both, 1.2, 4.0),
-            step("cost_2_mirrors_off", 1, false, 2, Lamps::Both, 1.2, 4.0),
-            step("cost_2_mirrors_on", 1, true, 2, Lamps::Both, 1.2, 4.0),
-            step("cost_3_mirrors_off", 1, false, 3, Lamps::Both, 1.2, 4.0),
-            step("cost_3_mirrors_on", 1, true, 3, Lamps::Both, 1.2, 4.0),
-        ]
-    }
-
-    /// The film after the pictures: the moving lamp's whole sweep, with the
-    /// mirrors' light, `FILM_STEP` seconds of the sweep a picture.
-    const FILM_FRAMES: u32 = 360;
-    const FILM_STEP: f32 = 0.05;
-
-    /// Frames to wait before each picture (more before the first, while the
-    /// pipelines are made), and to measure after it.
-    const WARM_UP: u32 = 90;
-    const FIRST_WARM_UP: u32 = 600;
-    const MEASURED: u32 = 240;
-
-    #[derive(Resource)]
-    struct Run {
-        folder: String,
-        steps: Vec<Step>,
-        step: usize,
-        frame: u32,
-        /// Each GPU pass's times over the measured frames, in ms, and when
-        /// its last measure was taken, to take each measure once.
-        gpu: Vec<(String, Vec<f64>, Option<std::time::Instant>)>,
-        frame_times: Vec<f64>,
-        /// `MIRROR_LIGHT_QUICK`: the pictures only, a few frames measured, no
-        /// film.
-        quick: bool,
-        /// `MIRROR_LIGHT_TIMING`: the timing steps, no pictures, no film.
-        timing: bool,
-    }
-
-    impl Run {
-        fn warm_up(&self) -> u32 {
-            if self.step == 0 {
-                FIRST_WARM_UP
-            } else {
-                WARM_UP
-            }
-        }
-
-        fn measured(&self) -> u32 {
-            if self.quick {
-                20
-            } else {
-                MEASURED
-            }
-        }
-    }
-
-    pub(super) fn resolution() -> WindowResolution {
-        let size = std::env::var("MIRROR_LIGHT_SIZE").ok().and_then(|size| {
-            let (width, height) = size.split_once('x')?;
-            Some((width.parse::<u32>().ok()?, height.parse::<u32>().ok()?))
-        });
-        let (width, height) = size.unwrap_or((1280, 720));
-        WindowResolution::new(width, height)
-    }
-
-    /// Timing, frames are not held back to the screen's rate: the GPU works
-    /// without a pause, its clocks steadier.
-    pub(super) fn present_mode() -> PresentMode {
-        if std::env::var("MIRROR_LIGHT_TIMING").is_ok() {
-            PresentMode::AutoNoVsync
-        } else {
-            PresentMode::default()
-        }
-    }
-
-    pub(super) fn add(app: &mut App) {
-        let Ok(folder) = std::env::var("MIRROR_LIGHT_PICTURES") else {
-            return;
-        };
-        let _ = std::fs::create_dir_all(format!("{folder}/film"));
-        let timing = std::env::var("MIRROR_LIGHT_TIMING").is_ok();
-        app.add_plugins(RenderDiagnosticsPlugin)
-            .insert_resource(Run {
-                folder,
-                steps: if timing {
-                    timing_steps()
-                } else {
-                    picture_steps()
-                },
-                step: 0,
-                frame: 0,
-                gpu: Vec::new(),
-                frame_times: Vec::new(),
-                quick: std::env::var("MIRROR_LIGHT_QUICK").is_ok(),
-                timing,
-            })
-            .add_systems(First, apply_step)
-            .add_systems(Last, (hide_help, record));
-    }
-
-    /// The pictures without the help text.
-    fn hide_help(mut texts: Query<&mut Visibility, With<HelpText>>) {
-        for mut visibility in &mut texts {
-            visibility.set_if_neq(Visibility::Hidden);
-        }
-    }
-
-    /// Holds the settings of the current step, whatever the clock says; in
-    /// the film, a step of the sweep every third frame.
-    fn apply_step(
-        run: Res<Run>,
-        mut settings: ResMut<Settings>,
-        mut cameras: Query<&mut Transform, With<MainCamera>>,
-    ) {
-        settings.moving_lamp_paused = true;
-        settings.fox_paused = true;
-        let Some(step) = run.steps.get(run.step) else {
-            // The film.
-            let picture = (run.frame / 3) as f32;
-            settings.mirror_light = true;
-            settings.kind = MirrorLightKind::Framed;
-            settings.mirrors = 3;
-            settings.lamps = Lamps::Both;
-            settings.moving_lamp_time = picture * FILM_STEP;
-            settings.fox_time = picture * FILM_STEP;
-            for mut transform in &mut cameras {
-                *transform = view(1).0;
-            }
-            return;
-        };
-        settings.mirror_light = step.mirror_light;
-        settings.kind = step.kind;
-        settings.mirrors = step.mirrors;
-        settings.lamps = step.lamps;
-        settings.moving_lamp_time = step.moving_lamp_time;
-        settings.fox_time = step.fox_time;
-        for mut transform in &mut cameras {
-            *transform = view(step.view).0;
-        }
-    }
-
-    fn record(
-        mut commands: Commands,
-        mut run: ResMut<Run>,
-        store: Res<DiagnosticsStore>,
-        time: Res<Time<Real>>,
-        mut exit: MessageWriter<AppExit>,
-    ) {
-        let Some(step) = run.steps.get(run.step) else {
-            if run.quick || run.timing {
-                exit.write(AppExit::Success);
-                return;
-            }
-            // The film: a picture of each step of the sweep, on its third
-            // frame, once the shadow maps have caught up.
-            if run.frame % 3 == 2 {
-                let path = format!("{}/film/{:04}.png", run.folder, run.frame / 3);
-                commands
-                    .spawn(Screenshot::primary_window())
-                    .observe(save_to_disk(path));
-            }
-            run.frame += 1;
-            // A few frames more for the last pictures to be written.
-            if run.frame >= 3 * FILM_FRAMES + 30 {
-                exit.write(AppExit::Success);
-            }
-            return;
-        };
-        let name = step.name.clone();
-        run.frame += 1;
-        let warm_up = run.warm_up();
-        if run.frame == warm_up && !run.timing {
-            let path = format!("{}/{}.png", run.folder, name);
-            commands
-                .spawn(Screenshot::primary_window())
-                .observe(save_to_disk(path));
-        }
-        if run.frame > warm_up + 10 {
-            run.frame_times.push(time.delta_secs_f64() * 1000.0);
-            for diagnostic in store.iter() {
-                let path = diagnostic.path().as_str();
-                if !path.ends_with("/elapsed_gpu") {
-                    continue;
-                }
-                let Some(measurement) = diagnostic.measurement() else {
-                    continue;
-                };
-                match run.gpu.iter_mut().find(|(p, _, _)| p == path) {
-                    Some((_, values, last)) => {
-                        if *last != Some(measurement.time) {
-                            values.push(measurement.value);
-                            *last = Some(measurement.time);
-                        }
-                    }
-                    None => run.gpu.push((
-                        path.to_string(),
-                        vec![measurement.value],
-                        Some(measurement.time),
-                    )),
-                }
-            }
-        }
-        if run.frame >= warm_up + 10 + run.measured() {
-            let mean = |values: &[f64]| values.iter().sum::<f64>() / values.len().max(1) as f64;
-            println!("RESULT {} frame {:.3} ms", name, mean(&run.frame_times));
-            let mut passes: Vec<_> = run
-                .gpu
-                .iter()
-                .map(|(p, v, _)| (p.clone(), mean(v)))
-                .collect();
-            passes.sort_by(|a, b| b.1.total_cmp(&a.1));
-            for (path, value) in passes {
-                println!("  {path} {value:.4} ms");
-            }
-            run.step += 1;
-            run.frame = 0;
-            run.gpu.clear();
-            run.frame_times.clear();
-        }
     }
 }
