@@ -22,6 +22,11 @@ const POINT_LIGHT_FLAGS_AFFECTS_LIGHTMAPPED_MESH_DIFFUSE_BIT: u32   = 1u << 3u;
 const POINT_LIGHT_FLAGS_CONTACT_SHADOWS_ENABLED_BIT: u32            = 1u << 4u;
 const POINT_LIGHT_FLAGS_SPOT_LIGHT_BIT: u32                         = 1u << 5u;
 const POINT_LIGHT_FLAGS_RECT_LIGHT_BIT: u32                         = 1u << 6u;
+// Above the flags, 8 bits: the frame a spot light shines through, its index in
+// `Lights::spot_frames` plus one (0: none); then 16 bits: the light it sends
+// back, its index plus one (0: none). See `SpotLightFrame` in render/light.rs.
+const POINT_LIGHT_FRAME_SHIFT: u32                                  = 8u;
+const POINT_LIGHT_FRAME_SOURCE_SHIFT: u32                           = 16u;
 
 struct DirectionalCascade {
     clip_from_world: mat4x4<f32>,
@@ -83,6 +88,21 @@ struct Lights {
     ambient_light_flags: u32,
     n_rect_lights: u32,
     rect_lights: array<RectLight, u32(constants::MAX_RECT_LIGHTS)>,
+    /// NOTE: this array size must be kept in sync with `MAX_SPOT_FRAMES` in
+    /// bevy_pbr/src/render/light.rs
+    spot_frames: array<SpotFrame, 8u>,
+};
+
+/// A frame a spot light shines through, in that light's view space
+/// (`SpotLightFrame`, render/light.rs).
+struct SpotFrame {
+    /// The third row of the light's shadow map projection, its near plane on
+    /// the frame's plane: the depth at a point `p` of the light's view space
+    /// is `(dot(depth_row.xyz, p) + depth_row.w) / -p.z`, 1 on the plane.
+    depth_row: vec4<f32>,
+    center: vec3<f32>,
+    half_width: vec3<f32>,
+    half_height: vec3<f32>,
 };
 
 const AMBIENT_LIGHT_FLAGS_AFFECTS_LIGHTMAPPED_MESHES_BIT: u32           = 1u << 0u;

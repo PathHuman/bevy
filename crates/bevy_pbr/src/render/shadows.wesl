@@ -1,5 +1,8 @@
 import package::render::{
-    mesh_view_types::POINT_LIGHT_FLAGS_SPOT_LIGHT_Y_NEGATIVE,
+    mesh_view_types::{
+        POINT_LIGHT_FLAGS_SPOT_LIGHT_Y_NEGATIVE, POINT_LIGHT_FRAME_SHIFT,
+        POINT_LIGHT_FRAME_SOURCE_SHIFT,
+    },
     mesh_view_bindings as view_bindings,
     shadow_sampling::{
         SPOT_SHADOW_TEXEL_SIZE, sample_shadow_cubemap, sample_shadow_cubemap_pcss,
@@ -107,12 +110,31 @@ fn fetch_spot_shadow(
     // convert to uv coordinates
     let shadow_uv = shadow_xy_ndc * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5, 0.5);
 
-    let depth = near_z / -projected_position.z;
+    var depth = near_z / -projected_position.z;
+
+    // A light shining through a frame (`SpotLightFrame`): no light where its
+    // ray to here does not cross the frame, the frame's edge a little soft;
+    // the depth as its shadow map was drawn, its near plane on the frame.
+    let frame = ((*light).flags >> POINT_LIGHT_FRAME_SHIFT) & 0xffu;
+    var through = 1.0;
+    var crossing = vec3<f32>(0.0);
+    if (frame != 0u) {
+        let depth_row = view_bindings::lights.spot_frames[frame - 1u].depth_row;
+        depth = (dot(depth_row.xyz, projected_position) + depth_row.w) / -projected_position.z;
+        let at = through_frame(frame - 1u, -surface_to_light * light_inv_rot);
+        crossing = at.xyz;
+        let soft = max(FRAME_EDGE * length(crossing), 1e-4);
+        if (at.w <= -0.5 * soft) {
+            return 0.0;
+        }
+        through = smoothstep(-0.5 * soft, 0.5 * soft, at.w);
+    }
 
     // If soft shadows are enabled, use the PCSS path.
     let array_index = i32(light_id) + view_bindings::lights.spot_light_shadowmap_offset;
+    var lit = 0.0;
     if ((*light).soft_shadow_size > 0.0) {
-        return sample_shadow_map_pcss(
+        lit = sample_shadow_map_pcss(
             shadow_uv,
             depth,
             array_index,
@@ -120,12 +142,72 @@ fn fetch_spot_shadow(
             SPOT_SHADOW_TEXEL_SIZE,
             (*light).soft_shadow_size,
         );
+    } else {
+        lit = sample_shadow_map(
+            shadow_uv,
+            depth,
+            array_index,
+            frag_coord_xy,
+            SPOT_SHADOW_TEXEL_SIZE,
+        );
     }
 
+    // What keeps the light this one sends back from the frame, where this
+    // light's ray to here crosses the frame, keeps this light too: for a
+    // mirror, whatever stands between the lamp and the mirror.
+    let source = (*light).flags >> POINT_LIGHT_FRAME_SOURCE_SHIFT;
+    if (source != 0u && lit > 0.0) {
+        let on_frame = (*light).position_radius.xyz + light_inv_rot * crossing;
+        lit *= spot_shadow_at(source - 1u, on_frame, frag_coord_xy);
+    }
+    return lit * through;
+}
+
+/// How soft a frame's edge is (`SpotLightFrame`), in radians seen from its
+/// light: about a shadow's edge, a few texels of its map.
+const FRAME_EDGE: f32 = 0.002;
+
+/// Where the ray from a spot light to a point of its view space crosses the
+/// frame the light shines through (`SpotLightFrame`), in that view space, and
+/// in `w` how far inside the frame that crossing is: below zero outside the
+/// frame, or when the frame is not between the light and the point.
+fn through_frame(frame_index: u32, point: vec3<f32>) -> vec4<f32> {
+    let frame = &view_bindings::lights.spot_frames[frame_index];
+    let depth_row = (*frame).depth_row;
+    // The part of the way from the light at which the depth row reads 1, the
+    // frame's plane.
+    let part = -depth_row.w / (dot(depth_row.xyz, point) + point.z);
+    if (!(part > 0.0 && part < 1.0)) {
+        return vec4<f32>(0.0, 0.0, 0.0, -1.0);
+    }
+    let crossing = point * part;
+    let half_size = vec2<f32>(length((*frame).half_width), length((*frame).half_height));
+    let from_center = crossing - (*frame).center;
+    let along = abs(vec2<f32>(
+        dot(from_center, (*frame).half_width),
+        dot(from_center, (*frame).half_height),
+    )) / half_size;
+    return vec4<f32>(crossing, min(half_size.x - along.x, half_size.y - along.y));
+}
+
+/// A spot light's shadow at a world-space point that no surface is at, such as
+/// a point on a mirror for the light it sends back: by its depth bias alone.
+fn spot_shadow_at(light_id: u32, point: vec3<f32>, frag_coord_xy: vec2<f32>) -> f32 {
+    let light = &view_bindings::clustered_lights.data[light_id];
+    let surface_to_light = (*light).position_radius.xyz - point;
+    var spot_dir = vec3<f32>((*light).light_custom_data.x, 0.0, (*light).light_custom_data.y);
+    spot_dir.y = sqrt(max(0.0, 1.0 - spot_dir.x * spot_dir.x - spot_dir.z * spot_dir.z));
+    if (((*light).flags & POINT_LIGHT_FLAGS_SPOT_LIGHT_Y_NEGATIVE) != 0u) {
+        spot_dir.y = -spot_dir.y;
+    }
+    let offset_position = -surface_to_light + (*light).shadow_depth_bias * normalize(surface_to_light);
+    let projected_position = offset_position * orthonormalize(-spot_dir);
+    let f_div_minus_z = 1.0 / ((*light).spot_light_tan_angle * -projected_position.z);
+    let shadow_uv = projected_position.xy * f_div_minus_z * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5, 0.5);
     return sample_shadow_map(
         shadow_uv,
-        depth,
-        array_index,
+        (*light).shadow_map_near_z / -projected_position.z,
+        i32(light_id) + view_bindings::lights.spot_light_shadowmap_offset,
         frag_coord_xy,
         SPOT_SHADOW_TEXEL_SIZE,
     );

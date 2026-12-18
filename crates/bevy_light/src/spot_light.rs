@@ -6,7 +6,7 @@ use bevy_camera::{
 use bevy_color::Color;
 use bevy_ecs::prelude::*;
 use bevy_image::Image;
-use bevy_math::{proj, Affine3A, Dir3, Mat3, Mat4, Vec3};
+use bevy_math::{proj, Affine3A, Dir3, Mat3, Mat4, Vec3, Vec4};
 use bevy_reflect::prelude::*;
 use bevy_shape::ViewFrustum;
 use bevy_transform::components::{GlobalTransform, Transform};
@@ -214,6 +214,50 @@ pub struct SpotLightTexture {
     /// The texture image. Only the R channel is read.
     /// Note the border of the image should be entirely black to avoid leaking light.
     pub image: Handle<Image>,
+}
+
+/// Add to a [`SpotLight`] to make it shine only through a flat rectangular
+/// frame, such as a mirror.
+///
+/// The light reaches a point only if the ray from the light to that point
+/// crosses the frame. Its shadow map starts at the frame's plane instead of at
+/// the light, so whatever stands behind the frame (the wall a mirror hangs on)
+/// casts no shadow.
+///
+/// A flat mirror sends a light back as a second light would, placed at the
+/// light's reflection behind the mirror: give that second light a
+/// [`SpotLightFrame`] on the mirror, and set [`SpotLightFrame::source`] to the
+/// first light so that whatever shades the mirror from it also shades the
+/// light the mirror sends back.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Reflect)]
+#[reflect(Component, Debug, Clone, PartialEq)]
+#[require(SpotLight)]
+pub struct SpotLightFrame {
+    /// The center of the frame, in world space.
+    pub center: Vec3,
+    /// From the center to the middle of the frame's right edge: the
+    /// direction and half the width of the frame, in world space.
+    pub half_width: Vec3,
+    /// From the center to the middle of the frame's top edge: the direction
+    /// and half the height of the frame, in world space.
+    ///
+    /// The frame lights the side that `half_width.cross(half_height)` points
+    /// to.
+    pub half_height: Vec3,
+    /// The spot light this light sends back, if any.
+    ///
+    /// Where that light's shadow map keeps its light from the frame, this
+    /// light gives none. Only used if that light has shadow maps enabled.
+    pub source: Option<Entity>,
+}
+
+impl SpotLightFrame {
+    /// The plane of the frame, as `(normal, w)` with `normal.dot(p) + w = 0`
+    /// for any point `p` on it, the normal pointing to the side it lights.
+    pub fn plane(&self) -> Vec4 {
+        let normal = self.half_width.cross(self.half_height).normalize();
+        normal.extend(-normal.dot(self.center))
+    }
 }
 
 /// A system that updates the bounding [`Sphere`] for changed spot lights.

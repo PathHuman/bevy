@@ -59,7 +59,7 @@ pub use point_light::{
 mod spot_light;
 pub use spot_light::{
     orthonormalize, spot_light_clip_from_view, spot_light_world_from_view,
-    update_spot_light_frusta, SpotLight, SpotLightTexture,
+    update_spot_light_frusta, SpotLight, SpotLightFrame, SpotLightTexture,
 };
 mod directional_light;
 pub use directional_light::{
