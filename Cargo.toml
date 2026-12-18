@@ -5980,6 +5980,17 @@ category = "3D Rendering"
 wasm = true
 
 [[example]]
+name = "mirror_light"
+path = "examples/3d/mirror_light.rs"
+doc-scrape-examples = true
+
+[package.metadata.example.mirror_light]
+name = "Mirror Light"
+description = "Demonstrates mirrors that send back the light of the lamps shining on them"
+category = "3D Rendering"
+wasm = false
+
+[[example]]
 name = "dynamic_mip_generation"
 path = "examples/2d/dynamic_mip_generation.rs"
 doc-scrape-examples = true
