@@ -68,6 +68,7 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
         ),
         With<Camera3d>,
     >,
+    spot_light_frames: Res<SpotLightFramesInUse>,
 ) {
     let fake_vertex_buffer_layout = &fake_vertex_buffer_layout(&mut mesh_vertex_buffer_layouts);
 
@@ -112,6 +113,10 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
 
         if has_irradiance_volumes {
             view_key |= MeshPipelineKey::IRRADIANCE_VOLUME;
+        }
+
+        if spot_light_frames.0 {
+            view_key |= MeshPipelineKey::SPOT_LIGHT_FRAMES;
         }
 
         if let Some(projection) = projection {

@@ -546,6 +546,13 @@ fn apply_pbr_lighting(
             );
         }
 
+        // A light shining through a frame (`SpotLightFrame`) reaches surfaces
+        // that receive no shadows only through the frame too.
+        @if(SPOT_LIGHT_FRAMES)
+        if ((in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) == 0u) {
+            shadow = shadows::spot_light_frame(light_id, in.world_position.xyz);
+        }
+
         @if(CONTACT_SHADOWS && DEPTH_PREPASS)
         if contact_shadow_enabled && (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u && shadow > 0.0 &&
                 (view_bindings::clustered_lights.data[light_id].flags &
@@ -577,6 +584,11 @@ fn apply_pbr_lighting(
                 view_bindings::clustered_lights.data[light_id].shadow_map_near_z,
                 in.frag_coord.xy,
             );
+        }
+
+        @if(SPOT_LIGHT_FRAMES)
+        if ((in.flags & (MESH_FLAGS_SHADOW_RECEIVER_BIT | MESH_FLAGS_TRANSMITTED_SHADOW_RECEIVER_BIT)) != (MESH_FLAGS_SHADOW_RECEIVER_BIT | MESH_FLAGS_TRANSMITTED_SHADOW_RECEIVER_BIT)) {
+            transmitted_shadow = shadows::spot_light_frame(light_id, diffuse_transmissive_lobe_world_position.xyz);
         }
 
         let transmitted_light_contrib =

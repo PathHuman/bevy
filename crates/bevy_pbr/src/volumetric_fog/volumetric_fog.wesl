@@ -28,6 +28,7 @@ import package::render::mesh_view_types::{
     POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT,
     POINT_LIGHT_FLAGS_VOLUMETRIC_BIT,
     POINT_LIGHT_FLAGS_SPOT_LIGHT_Y_NEGATIVE,
+    POINT_LIGHT_FRAME_SHIFT,
 };
 import package::render::shadow_sampling::{
     sample_shadow_map_hardware,
@@ -492,6 +493,19 @@ fn fetch_spot_shadow_without_normal(light_id: u32, frag_position: vec4<f32>, fra
     // the product of the transpose with a vector we can just post-multiply instead of pre-multiplying.
     // this allows us to keep the matrix construction code identical between CPU and GPU.
     let projected_position = offset_position * light_inv_rot;
+
+    // A light shining through a frame (`SpotLightFrame`).
+    @if(SPOT_LIGHT_FRAMES)
+    if ((((*light).flags >> POINT_LIGHT_FRAME_SHIFT) & 0xffu) != 0u) {
+        return package::render::shadows::fetch_framed_spot_shadow(
+            light_id,
+            -surface_to_light * light_inv_rot,
+            projected_position,
+            light_inv_rot,
+            false,
+            frag_coord_xy,
+        );
+    }
 
     // divide xy by perspective matrix "f" and by -projected.z (projected.z is -projection matrix's w)
     // to get ndc coordinates

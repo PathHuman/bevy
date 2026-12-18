@@ -247,6 +247,7 @@ impl Plugin for MeshRenderPlugin {
                 .init_gpu_resource::<MorphIndices>()
                 .init_gpu_resource::<MorphUniforms>()
                 .init_gpu_resource::<ViewKeyCache>()
+                .init_resource::<SpotLightFramesInUse>()
                 .init_resource::<GpuPreprocessingSupport>()
                 .init_resource::<RenderGpuCulledEntities>()
                 .add_systems(RenderStartup, skin_uniforms_from_world)
@@ -396,6 +397,7 @@ pub fn check_views_need_specialization(
             Has<ContactShadows>,
         ),
     )>,
+    spot_light_frames: Res<SpotLightFramesInUse>,
     mut seen_views: Local<HashSet<RetainedViewEntity>>,
 ) {
     seen_views.clear();
@@ -463,6 +465,10 @@ pub fn check_views_need_specialization(
 
         if has_contact_shadows {
             view_key |= MeshPipelineKey::CONTACT_SHADOWS;
+        }
+
+        if spot_light_frames.0 {
+            view_key |= MeshPipelineKey::SPOT_LIGHT_FRAMES;
         }
 
         if view.invert_culling {
@@ -3135,7 +3141,8 @@ bitflags::bitflags! {
         const INVERT_CULLING                    = 1 << 22;
         const PREPASS_READS_MATERIAL            = 1 << 23;
         const CONTACT_SHADOWS                   = 1 << 24;
-        const LAST_FLAG                         = Self::CONTACT_SHADOWS.bits();
+        const SPOT_LIGHT_FRAMES                 = 1 << 25; // Tests the frames spot lights shine through (`SpotLightFrame`)
+        const LAST_FLAG                         = Self::SPOT_LIGHT_FRAMES.bits();
 
         const ALL_PREPASS_BITS                  = Self::DEPTH_PREPASS.bits()
                                                 | Self::NORMAL_PREPASS.bits()
@@ -3522,6 +3529,10 @@ impl SpecializedMeshPipeline for MeshPipeline {
 
         if key.contains(MeshPipelineKey::CONTACT_SHADOWS) {
             shader_defs.push("CONTACT_SHADOWS".into());
+        }
+
+        if key.contains(MeshPipelineKey::SPOT_LIGHT_FRAMES) {
+            shader_defs.push("SPOT_LIGHT_FRAMES".into());
         }
 
         if key.contains(MeshPipelineKey::OIT_ENABLED) {

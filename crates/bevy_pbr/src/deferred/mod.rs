@@ -293,6 +293,10 @@ impl SpecializedRenderPipeline for DeferredLightingLayout {
             shader_defs.push("CONTACT_SHADOWS".into());
         }
 
+        if key.contains(MeshPipelineKey::SPOT_LIGHT_FRAMES) {
+            shader_defs.push("SPOT_LIGHT_FRAMES".into());
+        }
+
         if key.contains(MeshPipelineKey::HAS_PREVIOUS_SKIN) {
             shader_defs.push("HAS_PREVIOUS_SKIN".into());
         }

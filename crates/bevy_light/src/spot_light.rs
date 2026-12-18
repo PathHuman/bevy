@@ -247,7 +247,8 @@ pub struct SpotLightFrame {
     /// The spot light this light sends back, if any.
     ///
     /// Where that light's shadow map keeps its light from the frame, this
-    /// light gives none. Only used if that light has shadow maps enabled.
+    /// light gives none. Only used if that light has shadow maps enabled and
+    /// no frame of its own.
     pub source: Option<Entity>,
 }
 

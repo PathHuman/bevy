@@ -47,7 +47,10 @@ use bevy_transform::components::GlobalTransform;
 use bevy_utils::prelude::default;
 use bitflags::bitflags;
 
-use crate::{MeshPipelineViewLayoutKey, MeshPipelineViewLayouts, MeshViewBindGroup, ViewKeyCache};
+use crate::{
+    MeshPipelineKey, MeshPipelineViewLayoutKey, MeshPipelineViewLayouts, MeshViewBindGroup,
+    ViewKeyCache,
+};
 
 use super::FogAssets;
 
@@ -123,6 +126,10 @@ pub struct VolumetricFogPipelineKey {
 
     /// The volumetric fog has a 3D voxel density texture.
     has_density_texture: bool,
+
+    /// Spot lights may shine through frames
+    /// ([`MeshPipelineKey::SPOT_LIGHT_FRAMES`]).
+    spot_light_frames: bool,
 }
 
 /// The same as [`VolumetricFog`] and [`FogVolume`], but formatted for
@@ -541,6 +548,10 @@ impl SpecializedRenderPipeline for VolumetricFogPipeline {
             shader_defs.push("DENSITY_TEXTURE".into());
         }
 
+        if key.spot_light_frames {
+            shader_defs.push("SPOT_LIGHT_FRAMES".into());
+        }
+
         let layout = self
             .mesh_view_layouts
             .get_view_layout(key.mesh_pipeline_view_key);
@@ -618,6 +629,7 @@ pub fn prepare_volumetric_fog_pipelines(
             vertex_buffer_layout: plane_mesh.layout.clone(),
             target_format: view.target_format,
             has_density_texture: false,
+            spot_light_frames: mesh_pipeline_key.contains(MeshPipelineKey::SPOT_LIGHT_FRAMES),
         };
         let textureless_pipeline_id = pipelines.specialize(
             &pipeline_cache,

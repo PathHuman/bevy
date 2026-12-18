@@ -161,6 +161,35 @@ const POINT_LIGHT_FRAME_SHIFT: u32 = 8;
 /// index plus one (0: none). Must match `mesh_view_types.wesl`.
 const POINT_LIGHT_FRAME_SOURCE_SHIFT: u32 = 16;
 
+/// Whether any spot light has a [`SpotLightFrame`].
+///
+/// The lighting shaders test the frames only while one does
+/// ([`MeshPipelineKey::SPOT_LIGHT_FRAMES`]), so that they cost nothing to
+/// views without them.
+#[derive(Resource, Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct SpotLightFramesInUse(pub bool);
+
+/// Extracts whether any spot light has a [`SpotLightFrame`], and takes the
+/// frame away from the lights that lost theirs.
+pub fn extract_spot_light_frames(
+    mut in_use: ResMut<SpotLightFramesInUse>,
+    frames: Extract<Query<(), With<SpotLightFrame>>>,
+    mut removed_frames: Extract<RemovedComponents<SpotLightFrame>>,
+    render_entities: Extract<Query<&RenderEntity>>,
+    mut lights: Query<&mut ExtractedPointLight>,
+) {
+    in_use.set_if_neq(SpotLightFramesInUse(!frames.is_empty()));
+
+    // `extract_lights` extracts a light again only when it changes.
+    for entity in removed_frames.read() {
+        if let Ok(render_entity) = render_entities.get(entity)
+            && let Ok(mut light) = lights.get_mut(render_entity.id())
+        {
+            light.frame = None;
+        }
+    }
+}
+
 #[derive(Component, Debug)]
 pub struct ExtractedRectLight {
     pub color: LinearRgba,
@@ -1465,8 +1494,11 @@ pub fn prepare_lights(
                             let source_index =
                                 point_light_entities.iter().position(|e| *e == source)?;
                             let source_light = point_lights.get(source).ok()?.2;
+                            // Its shadow map read as any spot light's: not through
+                            // a frame of its own.
                             let shadowed = source_light.shadow_maps_enabled
                                 && source_light.spot_light_angles.is_some()
+                                && source_light.frame.is_none()
                                 && source_index >= point_light_count
                                 && source_index - point_light_count < spot_light_shadow_maps_count
                                 && source_index < 0xffff;
