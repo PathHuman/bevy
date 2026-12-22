@@ -101,9 +101,11 @@ pub struct ExtractedPointLight {
     pub frame: Option<SpotLightFrame>,
 }
 
-/// How many spot lights may shine through a [`SpotLightFrame`] in one view.
+/// How many spot lights may shine through a [`SpotLightFrame`] at once, for all
+/// views together.
 ///
-/// Must match the size of `Lights::spot_frames` in `mesh_view_types.wesl`.
+/// Must match the size of `Lights::spot_frames` in `mesh_view_types.wesl`, and
+/// the number in the docs of [`SpotLightFrame`].
 pub const MAX_SPOT_FRAMES: usize = 8;
 
 /// A [`SpotLightFrame`] as the shaders read it, in its light's view space.
@@ -164,8 +166,8 @@ const POINT_LIGHT_FRAME_SOURCE_SHIFT: u32 = 16;
 /// Whether any spot light has a [`SpotLightFrame`].
 ///
 /// The lighting shaders test the frames only while one does
-/// ([`MeshPipelineKey::SPOT_LIGHT_FRAMES`]), so that they cost nothing to
-/// views without them.
+/// ([`MeshPipelineKey::SPOT_LIGHT_FRAMES`]), and then in every view: the test
+/// costs nothing as long as no light has a frame.
 #[derive(Resource, Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct SpotLightFramesInUse(pub bool);
 

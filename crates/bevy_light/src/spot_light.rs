@@ -229,6 +229,10 @@ pub struct SpotLightTexture {
 /// [`SpotLightFrame`] on the mirror, and set [`SpotLightFrame::source`] to the
 /// first light so that whatever shades the mirror from it also shades the
 /// light the mirror sends back.
+///
+/// The light needs its shadow map: without [`SpotLight::shadow_maps_enabled`]
+/// it gives no light. At most eight lights with a frame shine at once, for all
+/// cameras together; the others give no light.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Reflect)]
 #[reflect(Component, Debug, Clone, PartialEq)]
 #[require(SpotLight)]
