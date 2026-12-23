@@ -473,6 +473,13 @@ fn fetch_spot_shadow_without_normal(light_id: u32, frag_position: vec4<f32>, fra
 
     let surface_to_light = (*light).position_radius.xyz - frag_position.xyz;
 
+    // A light shining through a frame (`SpotLightFrame`).
+    @if(SPOT_LIGHT_FRAMES)
+    if ((((*light).flags >> POINT_LIGHT_FRAME_SHIFT) & 0xffu) != 0u) {
+        return package::render::shadows::fetch_framed_spot_shadow(
+            light_id, -surface_to_light, vec3<f32>(0.0), false, frag_coord_xy);
+    }
+
     // construct the light view matrix
     var spot_dir = vec3<f32>((*light).light_custom_data.x, 0.0, (*light).light_custom_data.y);
     // reconstruct spot dir from x/z and y-direction flag
@@ -493,19 +500,6 @@ fn fetch_spot_shadow_without_normal(light_id: u32, frag_position: vec4<f32>, fra
     // the product of the transpose with a vector we can just post-multiply instead of pre-multiplying.
     // this allows us to keep the matrix construction code identical between CPU and GPU.
     let projected_position = offset_position * light_inv_rot;
-
-    // A light shining through a frame (`SpotLightFrame`).
-    @if(SPOT_LIGHT_FRAMES)
-    if ((((*light).flags >> POINT_LIGHT_FRAME_SHIFT) & 0xffu) != 0u) {
-        return package::render::shadows::fetch_framed_spot_shadow(
-            light_id,
-            -surface_to_light * light_inv_rot,
-            projected_position,
-            light_inv_rot,
-            false,
-            frag_coord_xy,
-        );
-    }
 
     // divide xy by perspective matrix "f" and by -projected.z (projected.z is -projection matrix's w)
     // to get ndc coordinates

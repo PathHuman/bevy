@@ -1,14 +1,16 @@
+use core::f32::consts::FRAC_PI_2;
+
 use bevy_asset::Handle;
 use bevy_camera::{
     primitives::{Frustum, Sphere},
     visibility::{self, ViewVisibility, Visibility, VisibilityClass, VisibleMeshEntities},
 };
 use bevy_color::Color;
-use bevy_ecs::prelude::*;
+use bevy_ecs::{lifecycle::HookContext, prelude::*, world::DeferredWorld};
 use bevy_image::Image;
-use bevy_math::{proj, Affine3A, Dir3, Mat3, Mat4, Vec3, Vec4};
+use bevy_math::{ops, proj, vec2, Affine3A, Dir3, Mat3, Mat4, Vec3, Vec4};
 use bevy_reflect::prelude::*;
-use bevy_shape::ViewFrustum;
+use bevy_shape::{HalfSpace, ViewFrustum};
 use bevy_transform::components::{GlobalTransform, Transform};
 
 use crate::cluster::ClusterVisibilityClass;
@@ -220,22 +222,25 @@ pub struct SpotLightTexture {
 /// frame, such as a mirror.
 ///
 /// The light reaches a point only if the ray from the light to that point
-/// crosses the frame. Its shadow map starts at the frame's plane instead of at
-/// the light, so whatever stands behind the frame (the wall a mirror hangs on)
-/// casts no shadow.
+/// crosses the frame. Its shadow map is its view through the frame, so whatever
+/// stands behind the frame (the wall a mirror hangs on) casts no shadow, and
+/// [`SpotLight::shadow_map_near_z`] is not used.
 ///
 /// A flat mirror sends a light back as a second light would, placed at the
 /// light's reflection behind the mirror: give that second light a
-/// [`SpotLightFrame`] on the mirror, and set [`SpotLightFrame::source`] to the
-/// first light so that whatever shades the mirror from it also shades the
-/// light the mirror sends back.
+/// [`SpotLightFrame`] on the mirror's face, and set [`SpotLightFrame::source`] to
+/// the first light so that whatever shades the mirror from it also shades the
+/// light the mirror sends back. A mirror whose face stands further before the
+/// frame than [`SpotLight::shadow_depth_bias`] shades all of that light.
 ///
-/// The light needs its shadow map: without [`SpotLight::shadow_maps_enabled`]
-/// it gives no light. At most eight lights with a frame shine at once, for all
-/// cameras together; the others give no light.
-#[derive(Component, Debug, Clone, Copy, PartialEq, Reflect)]
+/// At most eight lights with a frame shine at once, for all cameras together;
+/// the others give no light. The first light with a frame makes the scene's
+/// pipelines compile again: to have that done while the scene loads, spawn one
+/// with it, which may be hidden.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Reflect, FromTemplate)]
 #[reflect(Component, Debug, Clone, PartialEq)]
 #[require(SpotLight)]
+#[component(on_remove = on_remove_spot_light_frame)]
 pub struct SpotLightFrame {
     /// The center of the frame, in world space.
     pub center: Vec3,
@@ -243,26 +248,100 @@ pub struct SpotLightFrame {
     /// direction and half the width of the frame, in world space.
     pub half_width: Vec3,
     /// From the center to the middle of the frame's top edge: the direction
-    /// and half the height of the frame, in world space.
+    /// and half the height of the frame, in world space, perpendicular to
+    /// `half_width`.
     ///
     /// The frame lights the side that `half_width.cross(half_height)` points
     /// to.
     pub half_height: Vec3,
     /// The spot light this light sends back, if any.
     ///
-    /// Where that light's shadow map keeps its light from the frame, this
-    /// light gives none. Only used if that light has shadow maps enabled and
-    /// no frame of its own.
+    /// This light gives none while that light is hidden or gone, nor where that
+    /// light's shadow map keeps its light from the frame. The shadow map is
+    /// only read if both lights have one, and that light no frame of its own.
+    #[entities]
+    #[template(built_in)]
     pub source: Option<Entity>,
 }
 
-impl SpotLightFrame {
-    /// The plane of the frame, as `(normal, w)` with `normal.dot(p) + w = 0`
-    /// for any point `p` on it, the normal pointing to the side it lights.
-    pub fn plane(&self) -> Vec4 {
-        let normal = self.half_width.cross(self.half_height).normalize();
-        normal.extend(-normal.dot(self.center))
+/// A light that loses its frame changes: it shines as a plain spot light again.
+fn on_remove_spot_light_frame(mut world: DeferredWorld, context: HookContext) {
+    if let Some(mut light) = world.get_mut::<SpotLight>(context.entity) {
+        light.set_changed();
     }
+}
+
+/// A spot light's view through its [`SpotLightFrame`], as its shadow map is
+/// drawn: `(world_from_view, clip_from_view)`.
+///
+/// It looks from the light straight at the frame's plane, and covers the part of
+/// the frame that the light's cone reaches. Its near plane is `depth_bias` past
+/// the frame's plane, so that a mirror the frame lies on does not cast a shadow
+/// on all it lights.
+///
+/// Returns `None` if no light gets through the frame: the light does not stand
+/// behind it, its cone passes beside it, or it has no size.
+pub fn spot_light_frame_view(
+    transform: &GlobalTransform,
+    outer_angle: f32,
+    depth_bias: f32,
+    frame: &SpotLightFrame,
+) -> Option<(Affine3A, Mat4)> {
+    // The light sees the frame from behind, its right side on the left.
+    let (left, width) = Dir3::new_and_length(frame.half_width).ok()?;
+    let (up, height) = Dir3::new_and_length(frame.half_height).ok()?;
+    let right = -*left;
+    let forward = left.cross(*up);
+
+    let to_center = frame.center - transform.translation();
+    let distance = forward.dot(to_center);
+    let center = vec2(right.dot(to_center), up.dot(to_center));
+    let mut low = center - vec2(width, height);
+    let mut high = center + vec2(width, height);
+
+    // Seen along the frame's height, then along its width, the cone is a wedge
+    // around the light's direction: it cuts the frame's plane from `from` to `to`.
+    let direction = *transform.forward();
+    let ahead = forward.dot(direction);
+    let sin_outer = ops::sin(outer_angle.min(FRAC_PI_2));
+    for (axis, across) in [right.dot(direction), up.dot(direction)]
+        .into_iter()
+        .enumerate()
+    {
+        let sin_wedge = sin_outer / ops::hypot(across, ahead);
+        // Otherwise the cone holds the direction it is seen along.
+        if sin_wedge < 1.0 {
+            let middle = ops::atan2(across, ahead);
+            let wedge = ops::asin(sin_wedge);
+            let (from, to) = (middle - wedge, middle + wedge);
+            if from >= FRAC_PI_2 || to <= -FRAC_PI_2 {
+                return None;
+            }
+            if from > -FRAC_PI_2 {
+                low[axis] = low[axis].max(distance * ops::tan(from));
+            }
+            if to < FRAC_PI_2 {
+                high[axis] = high[axis].min(distance * ops::tan(to));
+            }
+        }
+    }
+    (distance > 0.0 && low.cmplt(high).all()).then(|| {
+        // Room for the shadow filter around the edges.
+        let margin = 0.005 * (high - low);
+        (low, high) = (low - margin, high + margin);
+        let size = high - low;
+        let world_from_view = Affine3A::from_mat3_translation(
+            Mat3::from_cols(right, *up, -forward),
+            transform.translation(),
+        );
+        let clip_from_view = Mat4::from_cols(
+            Vec4::new(2.0 * distance / size.x, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, 2.0 * distance / size.y, 0.0, 0.0),
+            ((low + high) / size).extend(0.0).extend(-1.0),
+            Vec4::new(0.0, 0.0, distance + depth_bias, 0.0),
+        );
+        (world_from_view, clip_from_view)
+    })
 }
 
 /// A system that updates the bounding [`Sphere`] for changed spot lights.
@@ -286,15 +365,22 @@ pub fn update_spot_light_bounding_spheres(
 /// Updates the frusta for all visible shadow mapped [`SpotLight`]s.
 pub fn update_spot_light_frusta(
     mut views: Query<
-        (&GlobalTransform, &SpotLight, &mut Frustum, &ViewVisibility),
+        (
+            &GlobalTransform,
+            &SpotLight,
+            Option<&SpotLightFrame>,
+            &mut Frustum,
+            &ViewVisibility,
+        ),
         Or<(
             Changed<GlobalTransform>,
             Changed<SpotLight>,
+            Changed<SpotLightFrame>,
             Changed<ViewVisibility>,
         )>,
     >,
 ) {
-    for (transform, spot_light, mut frustum, view_visibility) in &mut views {
+    for (transform, spot_light, frame, mut frustum, view_visibility) in &mut views {
         // The frusta are used for culling meshes to the light for shadow mapping
         // so if shadow mapping is disabled for this light, then the frusta are
         // not needed.
@@ -306,18 +392,158 @@ pub fn update_spot_light_frusta(
 
         // ignore scale because we don't want to effectively scale light radius and range
         // by applying those as a view transform to shadow map rendering of objects
-        let view_backward = transform.back();
-
-        let spot_world_from_view = spot_light_world_from_view(transform);
-        let spot_clip_from_view =
-            spot_light_clip_from_view(spot_light.outer_angle, spot_light.shadow_map_near_z);
+        let (spot_world_from_view, spot_clip_from_view) = frame
+            .and_then(|frame| {
+                spot_light_frame_view(
+                    transform,
+                    spot_light.outer_angle,
+                    spot_light.shadow_depth_bias,
+                    frame,
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    spot_light_world_from_view(transform),
+                    spot_light_clip_from_view(spot_light.outer_angle, spot_light.shadow_map_near_z),
+                )
+            });
+        let view_backward = Vec3::from(spot_world_from_view.matrix3.z_axis);
         let clip_from_world = spot_clip_from_view * spot_world_from_view.inverse();
 
-        *frustum = Frustum(ViewFrustum::from_clip_from_world_custom_far(
+        let mut view_frustum = ViewFrustum::from_clip_from_world_custom_far(
             &clip_from_world,
             &transform.translation(),
             &view_backward,
             spot_light.range,
-        ));
+        );
+        if frame.is_some() {
+            // What stands between the light and its frame casts no shadow.
+            let near = transform.translation() - spot_clip_from_view.w_axis.z * view_backward;
+            view_frustum.half_spaces[ViewFrustum::NEAR_PLANE_IDX] =
+                HalfSpace::new((-view_backward).extend(view_backward.dot(near)));
+        }
+        *frustum = Frustum(view_frustum);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_ecs::entity::EntityHashMap;
+    use bevy_math::vec3;
+
+    /// A frame 2 m wide and 1 m high, 3 m from a light at the origin that
+    /// shines towards -Z.
+    fn frame() -> SpotLightFrame {
+        SpotLightFrame {
+            center: vec3(0.0, 0.0, -3.0),
+            half_width: Vec3::NEG_X,
+            half_height: 0.5 * Vec3::Y,
+            source: None,
+        }
+    }
+
+    fn light_towards(direction: Vec3) -> GlobalTransform {
+        Transform::default().looking_to(direction, Vec3::Y).into()
+    }
+
+    /// Where a point is in a light's view: x and y from -1 to 1 across it, z
+    /// from 1 on the near plane to 0 at infinity.
+    fn project((world_from_view, clip_from_view): (Affine3A, Mat4), point: Vec3) -> Vec3 {
+        clip_from_view.project_point3(world_from_view.inverse().transform_point3(point))
+    }
+
+    #[test]
+    fn wide_light_sees_its_whole_frame() {
+        let view = spot_light_frame_view(&light_towards(Vec3::NEG_Z), 1.2, 0.0, &frame()).unwrap();
+        for corner in [vec3(1.0, 0.5, -3.0), vec3(-1.0, -0.5, -3.0)] {
+            let seen = project(view, corner);
+            assert!(seen.x.abs() > 0.98 && seen.x.abs() < 1.0);
+            assert!(seen.y.abs() > 0.98 && seen.y.abs() < 1.0);
+            assert!((seen.z - 1.0).abs() < 1e-5);
+        }
+        let beyond = project(view, vec3(1.0, 0.5, -9.0));
+        assert!(beyond.z > 0.0 && beyond.z < 1.0);
+    }
+
+    #[test]
+    fn narrow_light_sees_only_the_part_it_reaches() {
+        let view = spot_light_frame_view(&light_towards(Vec3::NEG_Z), 0.1, 0.0, &frame()).unwrap();
+        let radius = 3.0 * ops::tan(0.1);
+        let seen = project(view, vec3(radius, radius, -3.0));
+        assert!(seen.x.abs() > 0.98 && seen.x.abs() < 1.0);
+        assert!(seen.y.abs() > 0.98 && seen.y.abs() < 1.0);
+    }
+
+    #[test]
+    fn slanted_light_sees_all_it_reaches_of_its_frame() {
+        for direction in [
+            vec3(0.3, 0.1, -1.0),
+            vec3(-1.0, 0.5, -1.0),
+            vec3(0.2, 1.0, -0.1),
+            vec3(1.0, 0.0, 0.2),
+        ] {
+            let direction = direction.normalize();
+            for outer_angle in [0.1, 0.4, 0.9, 1.4] {
+                let view =
+                    spot_light_frame_view(&light_towards(direction), outer_angle, 0.0, &frame());
+                for x in -10..=10 {
+                    for y in -10..=10 {
+                        let point = vec3(0.1 * x as f32, 0.05 * y as f32, -3.0);
+                        if direction.angle_between(point) < outer_angle {
+                            let seen = project(view.unwrap(), point);
+                            assert!(seen.x.abs() <= 1.0 && seen.y.abs() <= 1.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn light_that_misses_its_frame_sees_nothing() {
+        // Its cone passes beside the frame.
+        assert!(spot_light_frame_view(&light_towards(Vec3::X), 0.4, 0.0, &frame()).is_none());
+        // It stands on the side the frame lights.
+        let before = Transform::from_xyz(0.0, 0.0, -4.0).looking_to(Vec3::Z, Vec3::Y);
+        assert!(spot_light_frame_view(&before.into(), 0.4, 0.0, &frame()).is_none());
+        // The frame has no size.
+        let nothing = SpotLightFrame {
+            half_width: Vec3::ZERO,
+            ..frame()
+        };
+        assert!(spot_light_frame_view(&light_towards(Vec3::NEG_Z), 0.4, 0.0, &nothing).is_none());
+    }
+
+    #[test]
+    fn frame_source_is_mapped_with_its_entity() {
+        let mut world = World::new();
+        let (saved, loaded) = (world.spawn_empty().id(), world.spawn_empty().id());
+        let mut frame = SpotLightFrame {
+            source: Some(saved),
+            ..frame()
+        };
+        let mut map = EntityHashMap::default();
+        map.insert(saved, loaded);
+        <SpotLightFrame as Component>::map_entities(&mut frame, &mut map);
+        assert_eq!(frame.source, Some(loaded));
+    }
+
+    #[test]
+    fn light_changes_when_it_loses_its_frame() {
+        let mut world = World::new();
+        let light = world.spawn(frame()).id();
+        world.clear_trackers();
+        assert!(!world
+            .entity(light)
+            .get_ref::<SpotLight>()
+            .unwrap()
+            .is_changed());
+        world.entity_mut(light).remove::<SpotLightFrame>();
+        assert!(world
+            .entity(light)
+            .get_ref::<SpotLight>()
+            .unwrap()
+            .is_changed());
     }
 }

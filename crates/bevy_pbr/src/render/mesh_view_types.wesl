@@ -4,7 +4,8 @@ struct ClusteredLight {
     light_custom_data: vec4<f32>,
     color_inverse_square_range: vec4<f32>,
     position_radius: vec4<f32>,
-    /// 'flags' is a bit field indicating various options. u32 is 32 bits so we have up to 32 options.
+    /// 'flags' is a bit field indicating various options, up to 8, and above them the frame a spot
+    /// light shines through (`POINT_LIGHT_FRAME_SHIFT`).
     flags: u32,
     shadow_depth_bias: f32,
     shadow_normal_bias: f32,
@@ -88,21 +89,25 @@ struct Lights {
     ambient_light_flags: u32,
     n_rect_lights: u32,
     rect_lights: array<RectLight, u32(constants::MAX_RECT_LIGHTS)>,
-    /// NOTE: this array size must be kept in sync with `MAX_SPOT_FRAMES` in
-    /// bevy_pbr/src/render/light.rs
-    spot_frames: array<SpotFrame, 8u>,
+    spot_frames: array<SpotFrame, u32(constants::MAX_SPOT_FRAMES)>,
 };
 
-/// A frame a spot light shines through, in that light's view space
-/// (`SpotLightFrame`, render/light.rs).
+/// A frame a spot light shines through (`SpotLightFrame`): the light's view
+/// through it (`GpuSpotFrame` in render/light.rs).
+///
+/// With `w` the way from the light to a point, `dot(plane.xyz, w)` is the
+/// point's depth in that view, and `(dot(u, w), dot(v, w))` over the depth its
+/// place in the shadow map.
 struct SpotFrame {
-    /// The third row of the light's shadow map projection, its near plane on
-    /// the frame's plane: the depth at a point `p` of the light's view space
-    /// is `(dot(depth_row.xyz, p) + depth_row.w) / -p.z`, 1 on the plane.
-    depth_row: vec4<f32>,
-    center: vec3<f32>,
-    half_width: vec3<f32>,
-    half_height: vec3<f32>,
+    u: vec3<f32>,
+    /// The light's distance to the view's near plane.
+    near: f32,
+    v: vec3<f32>,
+    /// The frame's normal, to the side it lights, and the light's distance to
+    /// its plane.
+    plane: vec4<f32>,
+    /// The frame's edges in the shadow map: left, top, right, bottom.
+    edges: vec4<f32>,
 };
 
 const AMBIENT_LIGHT_FLAGS_AFFECTS_LIGHTMAPPED_MESHES_BIT: u32           = 1u << 0u;

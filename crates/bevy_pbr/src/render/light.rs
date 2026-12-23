@@ -23,9 +23,9 @@ use bevy_light::cascade::Cascade;
 use bevy_light::cluster::assign::{calculate_cluster_factors, ClusterableObjectType};
 use bevy_light::SunDisk;
 use bevy_light::{
-    spot_light_clip_from_view, spot_light_world_from_view, AmbientLight, CascadeShadowConfig,
-    Cascades, DirectionalLight, DirectionalLightShadowMap, GlobalAmbientLight, PointLight,
-    PointLightShadowMap, RectLight, ShadowFilteringMethod, SpotLight, SpotLightFrame,
+    spot_light_clip_from_view, spot_light_frame_view, spot_light_world_from_view, AmbientLight,
+    CascadeShadowConfig, Cascades, DirectionalLight, DirectionalLightShadowMap, GlobalAmbientLight,
+    PointLight, PointLightShadowMap, RectLight, ShadowFilteringMethod, SpotLight, SpotLightFrame,
     VolumetricLight,
 };
 use bevy_log::warn_once;
@@ -33,7 +33,7 @@ use bevy_material::{
     key::{ErasedMaterialPipelineKey, ErasedMeshPipelineKey},
     MaterialProperties,
 };
-use bevy_math::{ops, proj, Mat4, UVec4, Vec3, Vec3A, Vec3Swizzles, Vec4, Vec4Swizzles};
+use bevy_math::{ops, proj, Affine3A, Mat4, UVec4, Vec2, Vec3, Vec3Swizzles, Vec4, Vec4Swizzles};
 use bevy_mesh::{Mesh3d, MeshVertexBufferLayoutRef};
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_platform::hash::FixedHasher;
@@ -96,63 +96,58 @@ pub struct ExtractedPointLight {
     pub soft_shadows_enabled: bool,
     /// whether this point light contributes diffuse light to lightmapped meshes
     pub affects_lightmapped_mesh_diffuse: bool,
-    /// The frame a spot light shines through, its `source` mapped to the
-    /// render world.
+    /// The frame a spot light shines through. Its `source` is an entity of the
+    /// main world.
     pub frame: Option<SpotLightFrame>,
 }
 
 /// How many spot lights may shine through a [`SpotLightFrame`] at once, for all
 /// views together.
 ///
-/// Must match the size of `Lights::spot_frames` in `mesh_view_types.wesl`, and
-/// the number in the docs of [`SpotLightFrame`].
+/// Must match the number in the docs of [`SpotLightFrame`].
 pub const MAX_SPOT_FRAMES: usize = 8;
 
-/// A [`SpotLightFrame`] as the shaders read it, in its light's view space.
+/// A [`SpotLightFrame`] as the shaders read it: its light's view through it
+/// ([`spot_light_frame_view`]).
+///
+/// With `w` the way from the light to a point, `plane.xyz · w` is the point's
+/// depth in that view, and `(u · w, v · w)` over the depth its place in the
+/// shadow map.
 #[derive(Copy, Clone, Debug, Default, ShaderType)]
 pub struct GpuSpotFrame {
-    /// The third row of the light's shadow map projection, its near plane on
-    /// the frame's plane: at a point `p` of the light's view space, the
-    /// depth is `(depth_row.xyz · p + depth_row.w) / -p.z`.
-    depth_row: Vec4,
-    center: Vec3,
-    half_width: Vec3,
-    half_height: Vec3,
+    u: Vec3,
+    /// The light's distance to the view's near plane.
+    near: f32,
+    v: Vec3,
+    /// The frame's normal, to the side it lights, and the light's distance to
+    /// its plane.
+    plane: Vec4,
+    /// The frame's edges in the shadow map: left, top, right, bottom.
+    edges: Vec4,
 }
 
-/// The third row of a spot light's shadow map projection with its near plane
-/// on `plane` (a world-space plane, `normal · p + w = 0`, its normal toward the
-/// side the light reaches) and its far plane at infinity, reversed: depth 1 on
-/// the plane, less beyond it, 0 at infinity.
-///
-/// This is the oblique near plane of [Lengyel 2005], as in
-/// `PerspectiveProjection::near_clip_plane`, with the far plane laid through
-/// the corner of the view at infinity furthest beyond the near plane so that
-/// every depth stays within 0 to 1.
-///
-/// Returns `None` if the light sees nothing beyond the plane.
-///
-/// [Lengyel 2005]: https://terathon.com/lengyel/Lengyel-Oblique.pdf
-pub fn spot_light_depth_row(
-    transform: &GlobalTransform,
-    tan_angle: f32,
-    plane: Vec4,
-) -> Option<Vec4> {
-    let world_from_view = spot_light_world_from_view(transform);
-    let normal = Vec3A::from(plane.xyz());
-    let axes = world_from_view.matrix3;
-    // The plane in the light's view space: `c · (p, 1) > 0` on its lit side.
-    let c = Vec4::new(
-        normal.dot(axes.x_axis),
-        normal.dot(axes.y_axis),
-        normal.dot(axes.z_axis),
-        normal.dot(world_from_view.translation) + plane.w,
-    );
-    // `c · q` for `q = (±t, ±t, -1, 0)`, the corner at infinity furthest beyond
-    // the plane.
-    let furthest = tan_angle * (c.x.abs() + c.y.abs()) - c.z;
-    // The third row `m3 = (0, 0, -1, 0)` becomes `m3 - c / (c · q)`.
-    (furthest > 1e-6).then(|| Vec4::NEG_Z - c / furthest)
+impl GpuSpotFrame {
+    fn new(frame: &SpotLightFrame, world_from_view: &Affine3A, clip_from_view: &Mat4) -> Self {
+        let clip_from_way = *clip_from_view * Mat4::from_mat3a(world_from_view.matrix3.transpose());
+        let [x, y, depth] = [0, 1, 3].map(|row| clip_from_way.row(row).xyz());
+        // From clip space to the shadow map's coordinates.
+        let (u, v) = (0.5 * (depth + x), 0.5 * (depth - y));
+        let to_center = frame.center - Vec3::from(world_from_view.translation);
+        let distance = depth.dot(to_center);
+        let place = |corner: Vec3| {
+            Vec2::new(u.dot(to_center + corner), v.dot(to_center + corner)) / distance
+        };
+        // The light sees the frame from behind, its right side on the left.
+        let left_top = place(frame.half_width + frame.half_height);
+        let right_bottom = place(-frame.half_width - frame.half_height);
+        Self {
+            u,
+            near: clip_from_view.w_axis.z,
+            v,
+            plane: depth.extend(distance),
+            edges: Vec4::from((left_top, right_bottom)),
+        }
+    }
 }
 
 /// Above a light's flags: the frame it shines through, its index in
@@ -171,25 +166,12 @@ const POINT_LIGHT_FRAME_SOURCE_SHIFT: u32 = 16;
 #[derive(Resource, Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct SpotLightFramesInUse(pub bool);
 
-/// Extracts whether any spot light has a [`SpotLightFrame`], and takes the
-/// frame away from the lights that lost theirs.
+/// Extracts whether any spot light has a [`SpotLightFrame`].
 pub fn extract_spot_light_frames(
     mut in_use: ResMut<SpotLightFramesInUse>,
     frames: Extract<Query<(), With<SpotLightFrame>>>,
-    mut removed_frames: Extract<RemovedComponents<SpotLightFrame>>,
-    render_entities: Extract<Query<&RenderEntity>>,
-    mut lights: Query<&mut ExtractedPointLight>,
 ) {
     in_use.set_if_neq(SpotLightFramesInUse(!frames.is_empty()));
-
-    // `extract_lights` extracts a light again only when it changes.
-    for entity in removed_frames.read() {
-        if let Ok(render_entity) = render_entities.get(entity)
-            && let Ok(mut light) = lights.get_mut(render_entity.id())
-        {
-            light.frame = None;
-        }
-    }
 }
 
 #[derive(Component, Debug)]
@@ -802,7 +784,17 @@ pub fn extract_lights(
             range: spot_light.range,
             radius: spot_light.radius,
             transform: *transform,
-            shadow_maps_enabled: spot_light.shadow_maps_enabled,
+            // No shadow map for a light that shines nothing through its frame.
+            shadow_maps_enabled: spot_light.shadow_maps_enabled
+                && frame.is_none_or(|frame| {
+                    spot_light_frame_view(
+                        transform,
+                        outer_angle,
+                        spot_light.shadow_depth_bias,
+                        frame,
+                    )
+                    .is_some()
+                }),
             contact_shadows_enabled: spot_light.contact_shadows_enabled,
             shadow_depth_bias: spot_light.shadow_depth_bias,
             // The factor of SQRT_2 is for the worst-case diagonal offset
@@ -817,13 +809,7 @@ pub fn extract_lights(
             soft_shadows_enabled: spot_light.soft_shadows_enabled,
             #[cfg(not(feature = "experimental_pbr_pcss"))]
             soft_shadows_enabled: false,
-            frame: frame.map(|frame| SpotLightFrame {
-                source: frame
-                    .source
-                    .and_then(|source| mapper.get(source).ok())
-                    .map(|render_entity| **render_entity),
-                ..*frame
-            }),
+            frame: frame.copied(),
         };
         entity_commands.insert((
             extracted_spot_light,
@@ -1468,60 +1454,55 @@ pub fn prepare_lights(
             }
         };
 
-        // A spot light shining through a frame: the frame in its view space,
-        // its index plus one above the flags, and the index plus one of the
-        // light it sends back, if that one's shadow map is drawn. A light
-        // whose frame finds no room, or whose view sees nothing beyond its
-        // frame, gives no light at all rather than shine past the frame.
+        // A spot light shining through a frame: above the flags, the index plus
+        // one of the frame, and the index plus one of the light it sends back,
+        // if that one's shadow map is drawn. It gives no light at all rather
+        // than shine past a frame that finds no room, or send back a light that
+        // does not shine.
         let mut frame_bits = 0;
         let mut dark = false;
+        // How much wider than its cone the light's shadow map is.
+        let mut shadow_map_width = 1.0;
         if let Some(frame) = &light.frame {
-            let depth_row =
-                spot_light_depth_row(&light.transform, spot_light_tan_angle, frame.plane());
-            // The frame is tested where the shadow map is read.
-            let shadowed = flags.contains(PointLightFlags::SHADOW_MAPS_ENABLED);
-            match depth_row {
-                Some(depth_row) if shadowed && spot_frames_count < MAX_SPOT_FRAMES => {
-                    let view_from_world = spot_light_world_from_view(&light.transform).inverse();
-                    spot_frames[spot_frames_count] = GpuSpotFrame {
-                        depth_row,
-                        center: view_from_world.transform_point3(frame.center),
-                        half_width: view_from_world.transform_vector3(frame.half_width),
-                        half_height: view_from_world.transform_vector3(frame.half_height),
-                    };
-                    spot_frames_count += 1;
-                    let source = frame
-                        .source
-                        .and_then(|source| {
-                            let source_index =
-                                point_light_entities.iter().position(|e| *e == source)?;
-                            let source_light = point_lights.get(source).ok()?.2;
-                            // Its shadow map read as any spot light's: not through
-                            // a frame of its own.
-                            let shadowed = source_light.shadow_maps_enabled
-                                && source_light.spot_light_angles.is_some()
-                                && source_light.frame.is_none()
-                                && source_index >= point_light_count
-                                && source_index - point_light_count < spot_light_shadow_maps_count
-                                && source_index < 0xffff;
-                            shadowed.then_some(source_index as u32 + 1)
-                        })
-                        .unwrap_or(0);
-                    frame_bits = (spot_frames_count as u32) << POINT_LIGHT_FRAME_SHIFT
-                        | source << POINT_LIGHT_FRAME_SOURCE_SHIFT;
-                }
-                _ => {
-                    if depth_row.is_some() && !shadowed {
-                        warn_once!(
-                            "A `SpotLight` with a `SpotLightFrame` gives no light without its shadow map."
-                        );
-                    } else if depth_row.is_some() {
-                        warn_once!(
-                            "More than {} spot lights shine through a `SpotLightFrame`: the others give no light.",
-                            MAX_SPOT_FRAMES
-                        );
-                    }
+            let view = light.spot_light_angles.and_then(|(_, outer)| {
+                spot_light_frame_view(&light.transform, outer, light.shadow_depth_bias, frame)
+            });
+            let source = frame.source.map(|source| {
+                point_light_entities.iter().position(|entity| {
+                    point_lights
+                        .get(*entity)
+                        .is_ok_and(|(_, main_entity, ..)| main_entity.id() == source)
+                })
+            });
+            match (view, source) {
+                (None, _) | (_, Some(None)) => dark = true,
+                _ if spot_frames_count == MAX_SPOT_FRAMES => {
+                    warn_once!(
+                        "More than {} spot lights shine through a `SpotLightFrame`: the others give no light.",
+                        MAX_SPOT_FRAMES
+                    );
                     dark = true;
+                }
+                (Some((world_from_view, clip_from_view)), source) => {
+                    spot_frames[spot_frames_count] =
+                        GpuSpotFrame::new(frame, &world_from_view, &clip_from_view);
+                    spot_frames_count += 1;
+                    shadow_map_width = 1.0
+                        / (clip_from_view.x_axis.x.min(clip_from_view.y_axis.y)
+                            * spot_light_tan_angle);
+                    let source = source.flatten().filter(|index| {
+                        // Its shadow map is read as any spot light's: not
+                        // through a frame of its own.
+                        let light = point_lights.get(point_light_entities[*index]).unwrap().2;
+                        light.shadow_maps_enabled
+                            && light.frame.is_none()
+                            && (point_light_count..point_light_count + spot_light_shadow_maps_count)
+                                .contains(index)
+                            && *index < 0xffff
+                    });
+                    frame_bits = (spot_frames_count as u32) << POINT_LIGHT_FRAME_SHIFT
+                        | source.map_or(0, |index| index as u32 + 1)
+                            << POINT_LIGHT_FRAME_SOURCE_SHIFT;
                 }
             }
         }
@@ -1539,7 +1520,7 @@ pub fn prepare_lights(
                 position_radius: light.transform.translation().extend(light.radius),
                 flags: flags.bits() | frame_bits,
                 shadow_depth_bias: light.shadow_depth_bias,
-                shadow_normal_bias: light.shadow_normal_bias,
+                shadow_normal_bias: light.shadow_normal_bias * shadow_map_width,
                 shadow_map_near_z: light.shadow_map_near_z,
                 spot_light_tan_angle,
                 decal_index: decals
@@ -1549,7 +1530,7 @@ pub fn prepare_lights(
                     .unwrap_or(u32::MAX),
                 range: light.range,
                 soft_shadow_size: if light.soft_shadows_enabled {
-                    light.radius
+                    light.radius / shadow_map_width
                 } else {
                     0.0
                 },
@@ -2431,24 +2412,21 @@ fn create_spot_shadow_map(
     directional_light_shadow_map_size: u32,
     gpu_preprocessing_support_max_supported_mode: GpuPreprocessingMode,
 ) {
-    let spot_world_from_view = spot_light_world_from_view(&light.transform);
-    let spot_world_from_view = spot_world_from_view.into();
-
     let angle = light.spot_light_angles.expect("lights should be sorted so that \
                 [point_light_count..point_light_count + spot_light_shadow_maps_count] are spot lights").1;
-    let mut spot_projection = spot_light_clip_from_view(angle, light.shadow_map_near_z);
-    // A spot light shining through a frame: its shadow map's near plane on the
-    // frame's plane, as `fetch_spot_shadow` reads its depth.
-    if let Some(depth_row) = light
+    let (spot_world_from_view, spot_projection) = light
         .frame
         .as_ref()
-        .and_then(|frame| spot_light_depth_row(&light.transform, ops::tan(angle), frame.plane()))
-    {
-        spot_projection.x_axis.z = depth_row.x;
-        spot_projection.y_axis.z = depth_row.y;
-        spot_projection.z_axis.z = depth_row.z;
-        spot_projection.w_axis.z = depth_row.w;
-    }
+        .and_then(|frame| {
+            spot_light_frame_view(&light.transform, angle, light.shadow_depth_bias, frame)
+        })
+        .unwrap_or_else(|| {
+            (
+                spot_light_world_from_view(&light.transform),
+                spot_light_clip_from_view(angle, light.shadow_map_near_z),
+            )
+        });
+    let spot_world_from_view = spot_world_from_view.into();
 
     let base_array_layer = (num_directional_cascades_enabled + light_index) as u32;
 
@@ -3377,5 +3355,41 @@ mod tests {
     #[test]
     fn hiding_spot_light_despawns_shadow_views() {
         hiding_light_despawns_shadow_views(SpotLight::default());
+    }
+
+    #[test]
+    fn shaders_read_a_framed_light_where_its_shadow_map_is_drawn() {
+        let light =
+            Transform::from_xyz(0.5, 2.0, 3.0).looking_at(Vec3::new(0.2, 1.0, 0.0), Vec3::Y);
+        let frame = SpotLightFrame {
+            center: Vec3::new(0.0, 1.5, 0.0),
+            half_width: Vec3::NEG_X,
+            half_height: 0.5 * Vec3::Y,
+            source: None,
+        };
+        let (world_from_view, clip_from_view) =
+            spot_light_frame_view(&light.into(), 0.6, 0.02, &frame).unwrap();
+        let read = GpuSpotFrame::new(&frame, &world_from_view, &clip_from_view);
+        let place = |point: Vec3| {
+            let way = point - light.translation;
+            let depth = read.plane.xyz().dot(way);
+            Vec3::new(read.u.dot(way), read.v.dot(way), read.near) / depth
+        };
+        for point in [Vec3::new(0.3, 0.1, -1.5), Vec3::new(-1.0, 1.7, -4.0)] {
+            let drawn =
+                clip_from_view.project_point3(world_from_view.inverse().transform_point3(point));
+            let drawn = Vec3::new(0.5 + 0.5 * drawn.x, 0.5 - 0.5 * drawn.y, drawn.z);
+            assert!(place(point).abs_diff_eq(drawn, 1e-5));
+        }
+        // The frame's edges, a little inside and a little outside of it.
+        for (scale, inside) in [(0.99, true), (1.01, false)] {
+            for side in [frame.half_width, frame.half_height] {
+                for side in [side, -side] {
+                    let at = place(frame.center + scale * side).xy();
+                    let within = at.cmpgt(read.edges.xy()).all() && at.cmplt(read.edges.zw()).all();
+                    assert_eq!(within, inside);
+                }
+            }
+        }
     }
 }
