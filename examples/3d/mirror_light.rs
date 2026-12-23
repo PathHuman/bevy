@@ -731,7 +731,7 @@ fn show_mirrors(
 /// mirror, with the lamp's beam reflected.
 fn update_mirror_lights(
     settings: Res<Settings>,
-    lamps: Query<(&SpotLight, &GlobalTransform), (With<Lamp>, Without<MirrorLight>)>,
+    lamps: Query<(&SpotLight, &Transform), (With<Lamp>, Without<MirrorLight>)>,
     mut mirror_lights: Query<(
         &MirrorLight,
         &mut SpotLight,
@@ -745,7 +745,7 @@ fn update_mirror_lights(
         let Ok((lamp, lamp_transform)) = lamps.get(mirror_light.lamp) else {
             continue;
         };
-        let lamp_position = lamp_transform.translation();
+        let lamp_position = lamp_transform.translation;
         // A mirror sends back nothing of a lamp behind it.
         let in_front = mirror.normal.dot(lamp_position - mirror.center) > 0.0;
         let on = settings.mirror_light && mirror_light.mirror < settings.mirrors && in_front;
