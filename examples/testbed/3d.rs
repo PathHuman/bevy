@@ -49,6 +49,7 @@ fn main() {
             OnEnter(Scene::TransparentSortPosition),
             transparent_sort_position::setup,
         )
+        .add_systems(OnEnter(Scene::SpotLightFrame), spot_light_frame::setup)
         .add_systems(Update, switch_scene)
         .add_systems(Update, gizmos::draw_gizmos.run_if(in_state(Scene::Gizmos)))
         .add_systems(
@@ -87,6 +88,7 @@ enum Scene {
     RenderLayers,
     ClearcoatNormalPrepass,
     TransparentSortPosition,
+    SpotLightFrame,
 }
 
 impl Scene {
@@ -102,6 +104,7 @@ impl Scene {
         Scene::RenderLayers,
         Scene::ClearcoatNormalPrepass,
         Scene::TransparentSortPosition,
+        Scene::SpotLightFrame,
     ];
 }
 
@@ -972,5 +975,105 @@ mod transparent_sort_position {
             transform.translation.z = move_to.z;
             commands.entity(entity).remove::<MoveTo>();
         }
+    }
+}
+
+mod spot_light_frame {
+    //! Visual regression test that a [`SpotLightFrame`] gives the light a mirror
+    //! sends back.
+    //!
+    //! On the left, a lamp shines on a dark mirror, and a light with a frame
+    //! stands for what the mirror sends back. On the right, there is a hole in the
+    //! place of the mirror, and behind it the reflections of the lamp, a plain spot
+    //! light, and of the ball in its beam. The floor must look the same on both
+    //! sides.
+
+    use bevy::{light::SpotLightFrame, prelude::*};
+
+    const CURRENT_SCENE: super::Scene = super::Scene::SpotLightFrame;
+
+    pub fn setup(
+        mut commands: Commands,
+        mut meshes: ResMut<Assets<Mesh>>,
+        mut materials: ResMut<Assets<StandardMaterial>>,
+    ) {
+        commands.spawn((
+            Camera3d::default(),
+            Transform::from_xyz(0.0, 3.2, 5.6).looking_at(Vec3::new(0.0, 0.5, 0.9), Vec3::Y),
+            DespawnOnExit(CURRENT_SCENE),
+        ));
+
+        let white = materials.add(Color::WHITE);
+        let mut spawn_mesh = |mesh: Mesh, position: Vec3, material: &Handle<StandardMaterial>| {
+            commands.spawn((
+                Mesh3d(meshes.add(mesh)),
+                MeshMaterial3d(material.clone()),
+                Transform::from_translation(position),
+                DespawnOnExit(CURRENT_SCENE),
+            ));
+        };
+        let ball = Sphere::new(0.12).mesh().build();
+        let ball_position = Vec3::new(0.1, 1.6, 0.8);
+        let lamp_position = Vec3::new(0.0, 2.2, 1.6);
+        let mirror_center = Vec3::new(0.0, 1.0, 0.0);
+        let across_the_mirror = Vec3::new(1.0, 1.0, -1.0);
+
+        spawn_mesh(
+            Cuboid::new(8.0, 0.1, 5.0).into(),
+            Vec3::new(0.0, -0.05, 2.5),
+            &white,
+        );
+        for side in [-1.8 * Vec3::X, 1.8 * Vec3::X] {
+            // The wall, thin, around a hole of 1 m x 0.8 m.
+            for (size, center) in [
+                (Vec3::new(1.0, 0.6, 0.01), Vec3::new(0.0, 0.3, 0.0)),
+                (Vec3::new(1.0, 1.0, 0.01), Vec3::new(0.0, 1.9, 0.0)),
+                (Vec3::new(1.2, 2.4, 0.01), Vec3::new(-1.1, 1.2, 0.0)),
+                (Vec3::new(1.2, 2.4, 0.01), Vec3::new(1.1, 1.2, 0.0)),
+            ] {
+                spawn_mesh(Cuboid::from_size(size).into(), side + center, &white);
+            }
+            spawn_mesh(ball.clone(), side + ball_position, &white);
+            spawn_mesh(
+                Cuboid::from_length(0.3).into(),
+                side + Vec3::new(-0.4, 0.15, 1.6),
+                &white,
+            );
+        }
+        let (mirror_side, hole_side) = (-1.8 * Vec3::X, 1.8 * Vec3::X);
+        spawn_mesh(
+            Cuboid::new(1.0, 0.8, 0.01).into(),
+            mirror_side + mirror_center,
+            &materials.add(Color::BLACK),
+        );
+        spawn_mesh(ball, hole_side + ball_position * across_the_mirror, &white);
+
+        let light = SpotLight {
+            intensity: 400_000.0,
+            shadow_maps_enabled: true,
+            inner_angle: 0.3,
+            outer_angle: 0.4,
+            ..default()
+        };
+        let lamp = |side: Vec3, position: Vec3| {
+            (
+                light,
+                Transform::from_translation(side + position)
+                    .looking_at(side + mirror_center, Vec3::Y),
+                DespawnOnExit(CURRENT_SCENE),
+            )
+        };
+        let source = commands.spawn(lamp(mirror_side, lamp_position)).id();
+        commands.spawn(lamp(hole_side, lamp_position));
+        commands.spawn((
+            lamp(mirror_side, lamp_position * across_the_mirror),
+            SpotLightFrame {
+                center: mirror_side + mirror_center + 0.005 * Vec3::Z,
+                half_width: 0.5 * Vec3::X,
+                half_height: 0.4 * Vec3::Y,
+                source: Some(source),
+            },
+        ));
+        commands.spawn(lamp(hole_side, lamp_position * across_the_mirror));
     }
 }
