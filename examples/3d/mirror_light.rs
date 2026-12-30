@@ -25,7 +25,7 @@ use bevy::{
     core_pipeline::tonemapping::{DebandDither, Tonemapping},
     diagnostic::{Diagnostic, DiagnosticsStore, FrameTimeDiagnosticsPlugin},
     light::SpotLightFrame,
-    math::{reflection_matrix, uvec2, vec3},
+    math::{reflection_matrix, uvec2, vec2, vec3},
     pbr::{ExtendedMaterial, MaterialExtension},
     prelude::*,
     render::render_resource::{AsBindGroup, TextureFormat},
@@ -66,18 +66,10 @@ struct MirrorPlace {
 }
 
 impl MirrorPlace {
-    /// The direction along the mirror's width, to its right as one faces it.
-    fn right(&self) -> Vec3 {
-        self.normal.cross(-self.up).normalize()
-    }
-
-    /// The mirror's transform for a 1 x 1 [`Plane3d`] mesh: the mesh's +Y
-    /// along the normal, its X along the width and its Z along the height.
+    /// The mirror's transform: its width along X, its height along Y, facing
+    /// along Z, as a [`Rectangle`] mesh and a [`SpotLightFrame`] are.
     fn transform(&self) -> Transform {
-        let rotation = Quat::from_mat3(&Mat3::from_cols(self.right(), self.normal, -self.up));
-        Transform::from_translation(self.center)
-            .with_rotation(rotation)
-            .with_scale(vec3(self.width, 1.0, self.height))
+        Transform::from_translation(self.center).looking_to(-self.normal, self.up)
     }
 
     /// The reflection across the mirror's plane, as a matrix.
@@ -85,16 +77,6 @@ impl MirrorPlace {
         Mat4::from_translation(self.center)
             * Mat4::from_mat3a(reflection_matrix(self.normal))
             * Mat4::from_translation(-self.center)
-    }
-
-    /// The frame its lights shine through.
-    fn frame(&self, source: Entity) -> SpotLightFrame {
-        SpotLightFrame {
-            center: self.center,
-            half_width: self.right() * (0.5 * self.width),
-            half_height: self.up * (0.5 * self.height),
-            source: Some(source),
-        }
     }
 }
 
@@ -153,11 +135,13 @@ fn moving_lamp_direction(seconds: f32) -> Vec3 {
 const BALL_POSITION: Vec3 = vec3(-0.25, 2.22, -3.7);
 const BALL_RADIUS: f32 = 0.2;
 
-/// A light a mirror sends back: the reflection of `lamp` in mirror `mirror`.
+/// A light a mirror sends back: the reflection of `lamp` in mirror `mirror`, and
+/// the frame it shines through.
 #[derive(Component)]
 struct MirrorLight {
     lamp: Entity,
     mirror: usize,
+    frame: SpotLightFrame,
 }
 
 /// A mirror's face, showing the image drawn by its camera.
@@ -295,7 +279,6 @@ fn setup(
     ));
 
     spawn_room(&mut commands, &mut meshes, &mut materials);
-    spawn_lamps(&mut commands, &mut meshes, &mut materials);
 
     commands.spawn((
         WorldAssetRoot(asset_server.load(GltfAssetLabel::Scene(0).from_asset(FOX_ASSET_PATH))),
@@ -313,11 +296,12 @@ fn setup(
         ..default()
     });
     let mut mirror_images = Vec::new();
+    let mut mirror_faces = Vec::new();
     for (index, mirror) in mirror_places().iter().enumerate() {
         let image = mirror_image(&mut images, size);
         mirror_images.push(image.clone());
-        commands.spawn((
-            Mesh3d(meshes.add(Plane3d::default().mesh().size(1.0, 1.0))),
+        let face = commands.spawn((
+            Mesh3d(meshes.add(Rectangle::new(mirror.width, mirror.height))),
             MeshMaterial3d(face_materials.add(ExtendedMaterial {
                 base: StandardMaterial {
                     base_color: Color::BLACK,
@@ -333,6 +317,7 @@ fn setup(
             RenderLayers::layer(MIRROR_FACE_LAYER),
             MirrorFace(index),
         ));
+        mirror_faces.push(face.id());
         commands.spawn((
             Camera3d::default(),
             Camera {
@@ -353,13 +338,11 @@ fn setup(
         ));
         // A thin frame around the mirror, a little behind it.
         let frame_size = vec3(mirror.width + 0.12, mirror.height + 0.12, 0.04);
-        let frame_rotation =
-            Quat::from_mat3(&Mat3::from_cols(mirror.right(), mirror.up, mirror.normal));
         commands.spawn((
             Mesh3d(meshes.add(Cuboid::from_size(frame_size))),
             MeshMaterial3d(frame_material.clone()),
             Transform::from_translation(mirror.center - mirror.normal * 0.025)
-                .with_rotation(frame_rotation),
+                .with_rotation(mirror.transform().rotation),
             MirrorPart(index),
         ));
     }
@@ -371,11 +354,7 @@ fn setup(
         Transform::from_translation(
             vec3(standing.center.x, 0.03, standing.center.z) - standing.normal * 0.1,
         )
-        .with_rotation(Quat::from_mat3(&Mat3::from_cols(
-            standing.right(),
-            Vec3::Y,
-            standing.normal,
-        ))),
+        .with_rotation(standing.transform().rotation),
         MirrorPart(2),
     ));
     commands.spawn((
@@ -395,6 +374,7 @@ fn setup(
         MirrorPart(2),
     ));
     commands.insert_resource(MirrorImages(mirror_images));
+    spawn_lamps(&mut commands, &mut meshes, &mut materials, &mirror_faces);
 
     commands.spawn((
         Text::new(""),
@@ -506,6 +486,7 @@ fn spawn_lamps(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
+    mirror_faces: &[Entity],
 ) {
     let housing = materials.add(StandardMaterial {
         base_color: Color::srgb(0.1, 0.1, 0.11),
@@ -578,14 +559,20 @@ fn spawn_lamps(
         // The light each mirror sends back, placed by
         // `update_mirror_lights`.
         for (mirror, place) in mirror_places().iter().enumerate() {
+            let frame = SpotLightFrame {
+                frame: mirror_faces[mirror],
+                half_size: 0.5 * vec2(place.width, place.height),
+                source: Some(lamp_entity),
+            };
             commands.spawn((
                 SpotLight::default(),
-                place.frame(lamp_entity),
+                frame,
                 Transform::default(),
                 Visibility::Hidden,
                 MirrorLight {
                     lamp: lamp_entity,
                     mirror,
+                    frame,
                 },
             ));
         }
@@ -635,12 +622,9 @@ fn change_settings(
             MirrorLightKind::PlainWithoutShadows => MirrorLightKind::Framed,
         };
         // The frame on each light a mirror sends back, or none.
-        let mirrors = mirror_places();
         for (entity, mirror_light) in &mirror_lights {
             if settings.kind == MirrorLightKind::Framed {
-                commands
-                    .entity(entity)
-                    .insert(mirrors[mirror_light.mirror].frame(mirror_light.lamp));
+                commands.entity(entity).insert(mirror_light.frame);
             } else {
                 commands.entity(entity).remove::<SpotLightFrame>();
             }

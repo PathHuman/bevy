@@ -1005,12 +1005,14 @@ mod spot_light_frame {
 
         let white = materials.add(Color::WHITE);
         let mut spawn_mesh = |mesh: Mesh, position: Vec3, material: &Handle<StandardMaterial>| {
-            commands.spawn((
-                Mesh3d(meshes.add(mesh)),
-                MeshMaterial3d(material.clone()),
-                Transform::from_translation(position),
-                DespawnOnExit(CURRENT_SCENE),
-            ));
+            commands
+                .spawn((
+                    Mesh3d(meshes.add(mesh)),
+                    MeshMaterial3d(material.clone()),
+                    Transform::from_translation(position),
+                    DespawnOnExit(CURRENT_SCENE),
+                ))
+                .id()
         };
         let ball = Sphere::new(0.12).mesh().build();
         let ball_position = Vec3::new(0.1, 1.6, 0.8);
@@ -1041,7 +1043,7 @@ mod spot_light_frame {
             );
         }
         let (mirror_side, hole_side) = (-1.8 * Vec3::X, 1.8 * Vec3::X);
-        spawn_mesh(
+        let mirror = spawn_mesh(
             Cuboid::new(1.0, 0.8, 0.01).into(),
             mirror_side + mirror_center,
             &materials.add(Color::BLACK),
@@ -1068,9 +1070,8 @@ mod spot_light_frame {
         commands.spawn((
             lamp(mirror_side, lamp_position * across_the_mirror),
             SpotLightFrame {
-                center: mirror_side + mirror_center + 0.005 * Vec3::Z,
-                half_width: 0.5 * Vec3::X,
-                half_height: 0.4 * Vec3::Y,
+                frame: mirror,
+                half_size: Vec2::new(0.5, 0.4),
                 source: Some(source),
             },
         ));

@@ -58,8 +58,9 @@ pub use point_light::{
 };
 mod spot_light;
 pub use spot_light::{
-    orthonormalize, spot_light_clip_from_view, spot_light_frame_view, spot_light_world_from_view,
-    update_spot_light_frusta, SpotLight, SpotLightFrame, SpotLightTexture,
+    orthonormalize, spot_light_clip_from_view, spot_light_world_from_view,
+    update_spot_light_frame_views, update_spot_light_frusta, FrameView, SpotLight, SpotLightFrame,
+    SpotLightFrameView, SpotLightTexture,
 };
 mod directional_light;
 pub use directional_light::{
@@ -208,6 +209,10 @@ impl Plugin for LightPlugin {
                         .in_set(SimulationLightSystems::UpdateLightFrusta)
                         .after(TransformSystems::Propagate)
                         .after(SimulationLightSystems::AssignLightsToClusters),
+                    update_spot_light_frame_views
+                        .after(TransformSystems::Propagate)
+                        .after(VisibilitySystems::VisibilityPropagate)
+                        .before(SimulationLightSystems::UpdateLightFrusta),
                     #[cfg(feature = "bevy_gizmos")]
                     update_spot_light_frusta
                         .in_set(SimulationLightSystems::UpdateLightFrusta)
