@@ -502,8 +502,7 @@ fn fetch_spot_shadow_without_normal(light_id: u32, frag_position: vec4<f32>, fra
     // convert to uv coordinates
     let shadow_uv = shadow_xy_ndc * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5, 0.5);
 
-    // 0.1 must match POINT_LIGHT_NEAR_Z
-    let depth = 0.1 / -projected_position.z;
+    let depth = (*light).shadow_map_near_z / -projected_position.z;
 
     return sample_shadow_map(
         shadow_uv,
